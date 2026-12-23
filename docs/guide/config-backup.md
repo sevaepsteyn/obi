@@ -43,6 +43,8 @@ obi configs history core-gw-1                    # change points (git history)
 obi configs diff core-gw-1 --since 1w            # what changed in the last week
 ```
 
+![obi configs history and diff: change points, then the redacted diff](../images/cli-config.png)
+
 ## Behaviour
 
 - **Format.** obi captures `/export terse` (one command per line), which gives clean, meaningful diffs.

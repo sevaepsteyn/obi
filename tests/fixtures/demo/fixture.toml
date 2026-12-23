@@ -38,6 +38,10 @@ community = "fakecommunity"
 [snmp.history]
 profiles = ["interfaces", "system"]
 
+# The fixture's events are from 2025: retention must not prune them as the calendar moves on.
+[audit]
+retention_days = 36500
+
 [logs]
 collectors = ["core", "northfield"]
 

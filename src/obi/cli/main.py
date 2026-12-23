@@ -54,7 +54,7 @@ from obi.core.config import (
     perms_warning,
 )
 from obi.core.drivers.mikrotik import MikrotikDriver
-from obi.core.logging import setup_logging
+from obi.core.logging import route_library_logs, setup_logging
 from obi.core.models import (
     LinkHealth,
     LogReport,
@@ -69,6 +69,7 @@ if TYPE_CHECKING:
 
     from obi.core.audit import AuditTrail
     from obi.core.config import Config
+    from obi.core.incidents.store import IncidentStore
     from obi.core.lighting import Lighting
     from obi.core.metricstore import Series
     from obi.core.radiostore import Transmission as RadioTransmission
@@ -1416,6 +1417,200 @@ weather_app = typer.Typer(
 app.add_typer(weather_app, name="weather")
 
 
+# --- feature 143: local-store maintenance ------------------------------------------------------
+
+store_app = typer.Typer(
+    help="Archive, compact and search obi's local stores (metrics, audit, syslog, text logs).",
+    no_args_is_help=True,
+)
+app.add_typer(store_app, name="store")
+
+_STORE_SCOPE = Annotated[
+    Path | None,
+    typer.Option("--scope", help="Path to the config/scope file (default: XDG config)."),
+]
+
+
+def _stores_config(scope: Path | None) -> Config:
+    setup_logging()
+    err = Console(stderr=True)
+    try:
+        config = load_config(scope or default_config_path())
+    except ConfigError as exc:
+        err.print(f"[red]config error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=2) from exc
+    if config.stores is None:
+        err.print("[red]store maintenance not configured:[/red] add a \\[stores] section.")
+        raise typer.Exit(code=2)
+    return config
+
+
+def _store_paths(config: Config) -> dict[str, Path]:
+    paths = {"audit": config.audit.db_path}
+    if config.snmp is not None and config.snmp.history is not None:
+        paths["metrics"] = config.snmp.history.db_path
+    if config.logs is not None:
+        paths["logs"] = config.logs.db_path
+    return {name: path.expanduser() for name, path in sorted(paths.items())}
+
+
+@store_app.command("compact")
+def store_compact(
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Show what would be archived; change nothing.")
+    ] = False,
+    scope: _STORE_SCOPE = None,
+) -> None:
+    """Archive old data, then remove it from the live stores (the nightly cron entrypoint).
+
+    Nothing is removed until its archive has been read back and matched. Safe to interrupt.
+    """
+
+    from collections.abc import Callable
+    from functools import partial
+
+    from obi.core import storekeep
+    from obi.core.audit import record_event
+    from obi.core.models import _utcnow
+    from obi.core.storebase import StoreError
+
+    config = _stores_config(scope)
+    stores = config.stores
+    assert stores is not None
+    paths = _store_paths(config)
+    now = _utcnow()
+    report = storekeep.KeepReport(dry_run=dry_run)
+    with storekeep.exclusive(stores.archive_dir) as mine:
+        if not mine:
+            Console().print("another `obi store compact` is running; nothing to do")
+            return
+        steps: list[tuple[str, Callable[[], None]]] = []
+        if "metrics" in paths:
+            steps.append((
+                "metrics",
+                lambda: storekeep.compact_metrics(
+                    paths["metrics"], stores.archive_dir,
+                    raw_days=stores.metrics_raw_days, report=report,
+                ),
+            ))  # fmt: skip
+        for name, keep_days in (("audit", stores.audit_days), ("logs", stores.logs_days)):
+            if name in paths and keep_days > 0:
+                steps.append((
+                    name,
+                    partial(
+                        storekeep.archive_events, name, paths[name], stores.archive_dir,
+                        keep_days=keep_days, now=now, report=report,
+                    ),
+                ))  # fmt: skip
+        steps.append((
+            "text logs",
+            lambda: storekeep.rotate_text_logs(
+                config.audit.db_path.expanduser().parent, stores.archive_dir,
+                min_bytes=stores.text_log_mb * 1024 * 1024, now=now, report=report,
+            ),
+        ))  # fmt: skip
+        for name, step in steps:
+            try:  # one store's trouble never costs the others their turn
+                step()
+            except (storekeep.ArchiveError, StoreError, OSError) as exc:
+                report.failures.append(f"{name}: {exc}")
+    for name in sorted(report.archived):
+        verb = "would archive and remove" if dry_run else "archived"
+        tail = "" if dry_run else f", removed {report.deleted[name]:,}"
+        typer.echo(f"{name}: {verb} {report.archived[name]:,} rows{tail}")
+    if report.rotated:
+        verb = "to rotate" if dry_run else "rotated"
+        typer.echo(f"text logs {verb}: {', '.join(report.rotated)}")
+    if report.in_use:
+        typer.echo(f"text logs left alone, still being written: {', '.join(report.in_use)}")
+    for failure in report.failures:
+        typer.echo(f"FAILED {failure}", err=True)
+    if not dry_run:
+        with _audit_capture(config, "cli:store-compact"):
+            record_event(
+                "action",
+                summary="local stores compacted" + (" with failures" if report.failures else ""),
+                payload={
+                    "archived": report.archived, "deleted": report.deleted,
+                    "rotated": report.rotated, "in_use": report.in_use, "failures": report.failures,
+                },
+                outcome="error" if report.failures else "ok",
+            )  # fmt: skip
+    if report.failures:
+        raise typer.Exit(code=1)
+
+
+@store_app.command("status")
+def store_status(scope: _STORE_SCOPE = None) -> None:
+    """Show the size of each live store and of its archive."""
+
+    config = _stores_config(scope)
+    assert config.stores is not None
+    for name, path in _store_paths(config).items():
+        live = path.stat().st_size if path.exists() else 0
+        files = [f for f in (config.stores.archive_dir / name).rglob("*.gz") if f.is_file()]
+        held = sum(f.stat().st_size for f in files)
+        typer.echo(
+            f"{name:8} live {live / 1e6:>9,.0f} MB   archive {held / 1e6:>7,.0f} MB "
+            f"in {len(files)} files"
+        )
+
+
+@store_app.command("search")
+def store_search(
+    store: Annotated[str, typer.Argument(help="audit or logs")],
+    text: Annotated[str, typer.Argument(help="Text to find (case-insensitive).")],
+    since: Annotated[str | None, typer.Option("--since", help="First day, YYYY-MM-DD.")] = None,
+    until: Annotated[str | None, typer.Option("--until", help="Last day, YYYY-MM-DD.")] = None,
+    limit: Annotated[int, typer.Option("--limit", min=1, help="Most records to print.")] = 100,
+    scope: _STORE_SCOPE = None,
+) -> None:
+    """Search archived audit events or syslog; prints one JSON record per line."""
+
+    import json
+    from datetime import date
+    from itertools import islice
+
+    from obi.core import storekeep
+
+    config = _stores_config(scope)
+    assert config.stores is not None
+    if store not in ("audit", "logs"):
+        typer.echo("store must be 'audit' or 'logs'", err=True)
+        raise typer.Exit(code=2)
+    try:
+        first = date.fromisoformat(since) if since else None
+        last = date.fromisoformat(until) if until else None
+    except ValueError as exc:
+        typer.echo(f"dates must be YYYY-MM-DD: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    hits = storekeep.search(config.stores.archive_dir, store, text, since=first, until=last)
+    for record in islice(hits, limit):
+        typer.echo(json.dumps(record, ensure_ascii=False))
+
+
+@store_app.command("vacuum")
+def store_vacuum(
+    store: Annotated[str, typer.Argument(help="metrics, audit or logs")],
+    scope: _STORE_SCOPE = None,
+) -> None:
+    """Shrink one store's file after compaction. Pause its collectors first: it blocks writers."""
+
+    from obi.core import storekeep
+    from obi.core.storebase import StoreError
+
+    path = _store_paths(_stores_config(scope)).get(store)
+    if path is None or not path.exists():
+        typer.echo(f"no such store: {store}", err=True)
+        raise typer.Exit(code=2)
+    try:
+        before, after = storekeep.vacuum(path)
+    except (storekeep.ArchiveError, StoreError) as exc:
+        typer.echo(f"vacuum failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"{store}: {before / 1e6:,.0f} MB -> {after / 1e6:,.0f} MB")
+
+
 @weather_app.command("run")
 def weather_run(
     json_output: Annotated[
@@ -1818,7 +2013,8 @@ dash_app = typer.Typer(
         "a netwatch read per router, the reference pings, and the store rollup — writing "
         "board.json for the DASH web board and paging red transitions (opt-in [dash.pager]) "
         "over the watch Slack DM path, plus real PlayaPage pages when [paging.alerts] is "
-        "enabled (feature 102). `obi dash show` renders the board in the terminal."
+        "enabled (feature 102). `obi dash show` prints the board; "
+        "`obi dash tui` keeps it open full-screen."
     ),
 )
 app.add_typer(dash_app, name="dash")
@@ -2670,6 +2866,101 @@ def dash_show(
         _render_dash_board(board, now_us, Console())
 
 
+@dash_app.command("history")
+def dash_history(
+    item: Annotated[
+        str | None, typer.Argument(help="Part of a device, link or uplink name (default: all).")
+    ] = None,
+    since: Annotated[
+        str, typer.Option("--since", help="Start: '2h', '3d' or an ISO date/time.")
+    ] = "1d",
+    until: Annotated[
+        str | None, typer.Option("--until", help="End, same formats (default: now).")
+    ] = None,
+    signal: Annotated[
+        str | None, typer.Option("--signal", help="fleet, netwatch, ping, internet, pipeline…")
+    ] = None,
+    limit: Annotated[int, typer.Option("--limit", min=1, help="Most changes to list.")] = 100,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON.")] = False,
+    scope: Annotated[
+        Path | None,
+        typer.Option("--scope", help="Path to the config/scope file (default: XDG config)."),
+    ] = None,
+) -> None:
+    """Show recorded status changes: what went down, when, and for how long."""
+
+    import json
+    from dataclasses import asdict
+    from datetime import UTC
+
+    from obi.core import statushistory
+    from obi.core.config import default_dash_state_dir
+    from obi.core.logstore import parse_when
+    from obi.core.models import _utcnow
+
+    setup_logging()
+    try:
+        config = load_config(scope or default_config_path())
+    except ConfigError as exc:
+        typer.echo(f"config error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    tz = config.logs.tzinfo() if config.logs is not None else UTC
+    start = parse_when(since, tz)
+    end = parse_when(until, tz) if until else _utcnow()
+    if start is None or end is None or start >= end:
+        typer.echo("--since and --until need '2h', '3d' or ISO times, in order", err=True)
+        raise typer.Exit(code=2)
+    state_dir = config.dash.state_dir if config.dash is not None else default_dash_state_dir()
+    path = state_dir.expanduser() / statushistory.HISTORY_FILE
+    if not path.exists():
+        typer.echo("no status history yet: the dash cycle writes it (obi dash run)", err=True)
+        raise typer.Exit(code=0)
+    since_us, until_us = (int(when.timestamp() * 1_000_000) for when in (start, end))
+    try:
+        conn = statushistory.connect_readonly(path)
+        try:
+            found = statushistory.search(
+                conn, since_us=since_us, until_us=until_us, item=item, signal=signal, limit=limit
+            )
+        finally:
+            conn.close()
+    except statushistory.StoreError as exc:
+        typer.echo(f"status history unavailable: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if json_output:
+        typer.echo(json.dumps(asdict(found)))
+    else:
+        typer.echo(statushistory.render(found, since_us=since_us, until_us=until_us, tz=tz))
+
+
+@dash_app.command("tui")
+def dash_tui(
+    scope: Annotated[
+        Path | None,
+        typer.Option("--scope", help="Path to the config/scope file (default: XDG config)."),
+    ] = None,
+) -> None:
+    """Keep the status board open full-screen: the DASH web widget in a terminal (read-only)."""
+
+    setup_logging()
+    err = Console(stderr=True)
+    try:
+        config = load_config(scope or default_config_path())
+    except ConfigError as exc:
+        err.print(f"[red]config error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=2) from exc
+
+    console = Console()
+    if not sys.stdin.isatty() or not console.is_terminal or console.is_dumb_terminal:
+        err.print("[red]obi dash tui needs an interactive terminal[/red] — use: obi dash show")
+        raise typer.Exit(code=2)
+
+    from obi.cli import dash_tui as tui
+    from obi.core.config import default_dash_state_dir
+
+    tui.run(config.dash.state_dir if config.dash is not None else default_dash_state_dir(), console)
+
+
 page_app = typer.Typer(
     add_completion=False,
     help=(
@@ -3197,6 +3488,15 @@ def _fmt_age(seconds: float | None) -> str:
     return f"{s // 3600}h {(s % 3600) // 60}m ago"
 
 
+def _fmt_duration(seconds: float) -> str:
+    s = int(seconds)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m {s % 60}s"
+    return f"{s // 3600}h {(s % 3600) // 60}m"
+
+
 def _config_or_default(config_path: Path) -> Config:
     """Load config, or fall back to defaults so read-only verbs work with a bare/empty config."""
 
@@ -3242,6 +3542,10 @@ def _liveness_line(spec: ServiceSpec, state: LaunchdState, config: Config) -> st
     if verdict.state == "wedged":
         return f"liveness: [red]possibly wedged[/red] (no heartbeat in {_fmt_age(verdict.age_s)})"
     if verdict.state == "disconnected":
+        # 139: a RUNNING listener that has lost its connection (a just-stopped one also has
+        # a fresh record, so the duration is shown only while the process is actually up).
+        if verdict.down_s is not None and state.running:
+            return f"liveness: [red]not connected[/red] (for {_fmt_duration(verdict.down_s)})"
         return "liveness: [yellow]not connected[/yellow]"
     return "liveness: [dim]unknown (no heartbeat file)[/dim]"
 
@@ -3437,9 +3741,14 @@ def slack_run(
     Read-only, same brain as ``obi chat``. Requires a [slack] config section (bot/app tokens +
     an allowlist of Slack user IDs). Connects outbound via Socket Mode; Ctrl-C stops it. This is
     what the launchd agent runs; use ``obi slack start`` to supervise it in the background.
+
+    Exits 4 when the Slack connection has been lost for two minutes and could not be restored
+    (feature 139), so a supervisor restarts it instead of leaving a deaf listener running.
     """
 
     setup_logging()
+    # 139: the Slack client library's reconnect warnings/errors belong in slack.log too.
+    route_library_logs("slack_sdk")
     logger = logging.getLogger("obi")
     err = Console(stderr=True)
     config_path = scope or default_config_path()
@@ -3493,10 +3802,18 @@ def slack_run(
         err.print(f"[yellow]warning:[/yellow] {runtime.context_warning}")
 
     from obi.slack.listener import SlackListener
+    from obi.slack.liveness import EXIT_CONNECTION_LOST, POLL_INTERVAL, hard_exit
 
     err.print("[dim]obi slack: listening for DMs (read-only). Press Ctrl-C to stop.[/dim]")
-    heartbeat = Heartbeat(spec.heartbeat_path, name="slack")
-    raise typer.Exit(code=SlackListener(config, runtime, heartbeat).run())
+    # 139: the listener reports its connection every POLL_INTERVAL; three missed reports and
+    # the beacon stops saying "connected".
+    heartbeat = Heartbeat(spec.heartbeat_path, name="slack", report_ttl=POLL_INTERVAL * 3)
+    code = SlackListener(config, runtime, heartbeat).run()
+    if code == EXIT_CONNECTION_LOST:
+        # 139: the connection was lost for good. End NOW so the supervisor restarts us — a
+        # normal exit would wait on any answer still stuck in a worker thread.
+        hard_exit(code)
+    raise typer.Exit(code=code)
 
 
 @slack_app.command("start")
@@ -5631,11 +5948,17 @@ def web_serve_cmd(
             # 088: the RADIO board's local-data route over the radio transcript store.
             radio_settings=config.radio,
             dash_settings=config.dash,
+            password=config.web.password,
         )
     except (RuntimeError, OSError) as exc:
         err.print(f"[red]web serve failed:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
+    if config.web.password is None:
+        console.print(
+            "[yellow]no \\[web] password set[/yellow] — anyone who can reach this server can open "
+            "the workspace."
+        )
     AuditTrail(config.audit_path).record(
         AuditRecord(
             timestamp=_utcnow(),
@@ -7309,6 +7632,268 @@ mcp_app = typer.Typer(
     ),
 )
 app.add_typer(mcp_app, name="mcp")
+
+
+incidents_app = typer.Typer(help="One failure, one incident (feature 145).", no_args_is_help=True)
+app.add_typer(incidents_app, name="incidents")
+
+
+def _incidents_config(scope: Path | None) -> Config:
+    setup_logging()
+    try:
+        config = load_config(scope or default_config_path())
+    except ConfigError as exc:
+        typer.echo(f"config error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    if config.incidents is None:
+        typer.echo("incidents are off: add an [incidents] section to the config", err=True)
+        raise typer.Exit(code=2)
+    return config
+
+
+@incidents_app.command("run")
+def incidents_run(scope: Annotated[Path | None, _SCOPE_OPT] = None) -> None:
+    """Record incidents as they happen, in the foreground. Sends nothing (stage "silent")."""
+
+    import fcntl
+    import signal
+
+    from obi.core.incidents import service as incidents
+    from obi.core.service import HEARTBEAT_STALE_AFTER, Heartbeat, incidents_spec
+
+    config = _incidents_config(scope)
+    path = incidents.incidents_db(config)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_suffix(".lock").open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        typer.echo("another `obi incidents run` is already recording", err=True)
+        raise typer.Exit(code=1) from exc
+    stopping: list[int] = []
+    for name in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(name, lambda signum, _frame: stopping.append(signum))
+    service = incidents.build(config, scope or default_config_path())
+    beacon = Heartbeat(
+        incidents_spec().heartbeat_path, name="incidents", report_ttl=HEARTBEAT_STALE_AFTER
+    )
+    typer.echo(f"obi incidents: recording only; {len(service.tails)} live log(s)")
+    beacon.start()
+    try:
+        code = incidents.run(
+            service, stop=lambda: bool(stopping), beat=lambda: beacon.set_connected(True)
+        )
+    finally:
+        beacon.stop()
+        service.store.close()
+    raise typer.Exit(code=code)
+
+
+@incidents_app.command("start")
+def incidents_start(
+    scope: Annotated[Path | None, _SCOPE_OPT] = None,
+    login: Annotated[bool | None, _LOGIN_OPT] = None,
+    exec_override: Annotated[Path | None, _EXEC_OPT] = None,
+) -> None:
+    """Install and start the recorder as a supervised launchd agent."""
+
+    _incidents_config(scope)
+    _svc_start("incidents", scope, login, exec_override)
+
+
+@incidents_app.command("stop")
+def incidents_stop(scope: Annotated[Path | None, _SCOPE_OPT] = None) -> None:
+    """Stop the recorder until `obi incidents start`."""
+
+    _svc_stop("incidents", scope)
+
+
+@incidents_app.command("restart")
+def incidents_restart(scope: Annotated[Path | None, _SCOPE_OPT] = None) -> None:
+    """Restart the recorder in place. It resumes where it was."""
+
+    _svc_restart("incidents", scope)
+
+
+@incidents_app.command("logs")
+def incidents_logs(
+    lines: Annotated[int, _LINES_OPT] = 40, follow: Annotated[bool, _FOLLOW_OPT] = False
+) -> None:
+    """Tail the recorder's own log."""
+
+    _svc_logs("incidents", lines, follow)
+
+
+def _incident_store(config: Config) -> IncidentStore:
+    from obi.core.incidents import service as incidents
+    from obi.core.incidents.store import IncidentStore
+
+    path = incidents.incidents_db(config)
+    if not path.exists():
+        typer.echo("nothing recorded yet: obi incidents start", err=True)
+        raise typer.Exit(code=0)
+    return IncidentStore(path, readonly=True)
+
+
+@incidents_app.command("status")
+def incidents_status(scope: Annotated[Path | None, _SCOPE_OPT] = None) -> None:
+    """Is it recording, can it see the network, and which live logs is it following?"""
+
+    import json
+
+    config = _incidents_config(scope)
+    _svc_status("incidents", scope)
+    store = _incident_store(config)
+    try:
+        raw = store.get("status")
+    finally:
+        store.close()
+    if raw is None:
+        return
+    state = json.loads(raw)
+    typer.echo(
+        f"\nstage {state['stage']}, {state['mode']}: {state['open']} open; "
+        f"map of {state['sites']} sites and {state['links']} links"
+    )
+    for name, tail in state["tails"].items():
+        typer.echo(f"  {name}: {'live' if tail['connected'] else tail['error'] or 'no lines yet'}")
+
+
+@incidents_app.command("list")
+def incidents_list(
+    about: Annotated[
+        str | None, typer.Argument(help="Part of a site, link or device name (default: all).")
+    ] = None,
+    since: Annotated[
+        str, typer.Option("--since", help="Start: '2h', '3d' or an ISO date/time.")
+    ] = "7d",
+    brief: Annotated[
+        bool, typer.Option("--brief", help="Include drops too short to report.")
+    ] = False,
+    scope: Annotated[Path | None, _SCOPE_OPT] = None,
+) -> None:
+    """List recorded incidents, newest first, and any time obi could not see the network."""
+
+    from datetime import UTC
+
+    from obi.core.incidents import history
+    from obi.core.logstore import parse_when
+    from obi.core.models import _utcnow
+
+    config = _incidents_config(scope)
+    tz = config.logs.tzinfo() if config.logs else UTC
+    start = parse_when(since, tz)
+    if start is None:
+        typer.echo("--since needs '2h', '3d' or an ISO time", err=True)
+        raise typer.Exit(code=2)
+    since_us, until_us = (int(w.timestamp() * 1_000_000) for w in (start, _utcnow()))
+    store = _incident_store(config)
+    try:
+        found = store.find(
+            since_us=since_us, until_us=until_us, text=about, brief=brief, limit=200
+        )
+        blind = store.blind_periods(since_us, until_us)
+    finally:
+        store.close()
+    lines = [history.describe(i, tz) for i in found] or ["No incidents recorded in this window."]
+    typer.echo("\n".join([*lines, *history.render_blind(blind, tz)]))
+
+
+@incidents_app.command("show")
+def incidents_show(
+    name: Annotated[str, typer.Argument(help="An incident id, such as INC-0042.")],
+    scope: Annotated[Path | None, _SCOPE_OPT] = None,
+) -> None:
+    """Show one incident: what failed, the evidence, and what obi would have sent."""
+
+    from datetime import UTC
+
+    from obi.core.incidents import history
+
+    config = _incidents_config(scope)
+    store = _incident_store(config)
+    try:
+        found = store.incident(name.upper())
+        effects = store.effects(name.upper())
+    finally:
+        store.close()
+    if found is None:
+        typer.echo(f"no incident {name}", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(history.describe_fully(found, effects, config.logs.tzinfo() if config.logs else UTC))
+
+
+@incidents_app.command("replay")
+def incidents_replay(
+    since: Annotated[
+        str, typer.Option("--since", help="Start: '2h', '3d' or an ISO date/time.")
+    ] = "7d",
+    until: Annotated[
+        str | None, typer.Option("--until", help="End, same formats (default: now).")
+    ] = None,
+    home: Annotated[
+        str | None, typer.Option("--home", help="obi's own site (default: [dash] ping_router's).")
+    ] = None,
+    maintenance: Annotated[
+        bool,
+        typer.Option(help="Apply today's maintenance list; turn off for an earlier season."),
+    ] = True,
+    scope: Annotated[
+        Path | None,
+        typer.Option("--scope", help="Path to the config/scope file (default: XDG config)."),
+    ] = None,
+) -> None:
+    """Show the incidents a stored period would have given. Sends nothing, calls no model."""
+
+    from obi.core import logstore
+    from obi.core.dash import load_board
+    from obi.core.incidents import history
+    from obi.core.incidents.map import SiteMap
+    from obi.core.incidents.replay import replay
+    from obi.core.maintenance import Maintenance
+    from obi.core.models import _utcnow
+
+    setup_logging()
+    try:
+        config = load_config(scope or default_config_path())
+    except ConfigError as exc:
+        typer.echo(f"config error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    if config.logs is None or config.dash is None:
+        typer.echo("replay needs [logs] and [dash]", err=True)
+        raise typer.Exit(code=2)
+    tz = config.logs.tzinfo()
+    start = logstore.parse_when(since, tz)
+    end = logstore.parse_when(until, tz) if until else _utcnow()
+    if start is None or end is None or start >= end:
+        typer.echo("--since and --until need '2h', '3d' or ISO times, in order", err=True)
+        raise typer.Exit(code=2)
+    board = load_board(config.dash.state_dir.expanduser())
+    site = home or (config.dash.ping_router or "").split("-")[0]
+    if board is None or not site:
+        typer.echo("replay needs a dashboard snapshot (obi dash run) and --home", err=True)
+        raise typer.Exit(code=2)
+    active = Maintenance.build(config.maintenance) if maintenance else Maintenance()
+    sites = SiteMap.build(
+        history.fleet_names(board),
+        home=site,
+        extra_sites=config.dash.pager.extra_sites if config.dash.pager else (),
+        excluded=lambda name: active.link(name) is not None,
+    )
+    allowed = history.allowed_by(active, config.uisp.ignore_names if config.uisp else ())
+    start_us, end_us = (int(when.timestamp() * 1_000_000) for when in (start, end))
+    try:
+        conn = logstore.connect_readonly(config.logs.db_path.expanduser())
+        try:
+            rows = logstore.incident_rows(conn, start_us, end_us)
+            events = history.read_events(rows, sites, allowed)
+        finally:
+            conn.close()
+    except logstore.StoreError as exc:
+        typer.echo(f"log store unavailable: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    days = (end_us - start_us) / 86_400_000_000
+    typer.echo(history.render_replay(replay(events, sites), tz, days))
 
 
 @mcp_app.command("serve")

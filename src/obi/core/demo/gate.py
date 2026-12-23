@@ -505,7 +505,9 @@ class LeakGate:
                 cols = [r[1] for r in conn.execute(f'PRAGMA table_info("{name}")')]
                 lat_cols = [c for c in cols if c.casefold().startswith("lat")]
                 lon_cols = [c for c in cols if c.casefold().startswith("lon")]
-                for row in conn.execute(f'SELECT rowid, * FROM "{name}"'):
+                # Only labels a finding; a WITHOUT ROWID table (143's rollups) has none to give.
+                label = "NULL" if "without rowid" in sql.casefold() else "rowid"
+                for row in conn.execute(f'SELECT {label}, * FROM "{name}"'):
                     rowid, values = row[0], row[1:]
                     record = dict(zip(cols, values, strict=False))
                     for col, value in record.items():

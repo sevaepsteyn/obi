@@ -10,6 +10,17 @@
 
 <sub>Screenshots from the demo: a fictional network, sanitized from real data.</sub>
 
+## Sign-in
+
+The workspace shows device configs and the audit trail, so you can put it behind a shared password:
+
+```toml
+[web]
+password = "at least 8 characters"
+```
+
+Restart the web server (`obi web restart`) after changing it. Each browser signs in once and stays signed in for 30 days; changing the password signs everyone out. Without a password there is no sign-in, and anyone who can reach the server can open the workspace. Requests from other websites are refused either way.
+
 ## Overview
 
 - Read-only end to end. Needs `[uisp]`: the controller provides coordinates and link topology.

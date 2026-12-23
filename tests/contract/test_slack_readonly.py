@@ -30,6 +30,9 @@ _EXPECTED_TOOLS = {
     "query_health",
     # feature 118: the 095 board — the primary overall-status answer, local read.
     "dash_status",
+    "status_history",
+    # feature 145: recorded incidents, local read.
+    "incidents_search",
     "weather_forecast",
     "gate_traffic",
     "logs_query",

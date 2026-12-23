@@ -21,6 +21,11 @@ class ChatUnavailable(Exception):
     """
 
 
+class ChatRejected(ChatUnavailable):
+    """The model was reachable but refused THIS request (malformed, too large). Retrying the same
+    input cannot help, which is what separates it from an outage (feature 142)."""
+
+
 @dataclass
 class TextBlock:
     """A model text-output block."""
@@ -146,6 +151,10 @@ class AnthropicLLMClient:
                 "work: `obi routeros discover`, `obi status`."
             ) from exc
         except anthropic.APIStatusError as exc:  # rate limit / 5xx / other server-side error
+            # An exhausted credit balance also arrives as a 400, but it is an outage, not a
+            # verdict on this request.
+            if exc.status_code in (400, 413, 422) and "credit balance" not in str(exc).lower():
+                raise ChatRejected(f"the reasoning model rejected the request: {exc}") from exc
             raise ChatUnavailable(f"the reasoning model returned an error: {exc}") from exc
         return _to_response(message)
 

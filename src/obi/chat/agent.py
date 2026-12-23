@@ -72,6 +72,15 @@ class ConversationResult:
     usage: TurnUsage = field(default_factory=TurnUsage)
 
 
+#: What the user sees when the reply was cut off mid-lookup (feature 142).
+CUT_OFF_NOTICE = (
+    "(my reply was cut off before I could finish looking that up — please ask again, "
+    "or ask for something narrower)"
+)
+#: The same, when it was the written answer that hit the length limit (feature 144).
+CUT_SHORT_NOTICE = "(cut short at the length limit — ask me to continue)"
+
+
 def _assistant_content(blocks: list[Any]) -> list[dict[str, Any]]:
     """Rebuild the assistant message content (in wire form) from normalized blocks."""
 
@@ -107,13 +116,25 @@ def run_conversation(
             system=system, tools=tools, messages=messages, model=model, max_tokens=max_tokens
         )
         usage.add(response)
-        messages.append({"role": "assistant", "content": _assistant_content(response.content)})
-
         tool_uses = response.tool_uses()
-        if response.stop_reason != "tool_use" or not tool_uses:
+        # 144: seen live — four complete lookups on a turn marked "end_turn". They are requests like
+        # any other; only a reply that was really cut off leaves a call that cannot be run.
+        if not tool_uses or response.stop_reason not in ("tool_use", "end_turn"):
+            answer = response.text()
+            if tool_uses:
+                # 142: cut off (usually max_tokens) while composing a tool call. The call will
+                # never run, and a tool_use without its tool_result makes the API reject every
+                # later turn of this conversation — so it must never reach the history.
+                answer = f"{answer}\n\n{CUT_OFF_NOTICE}" if answer.strip() else CUT_OFF_NOTICE
+            elif response.stop_reason == "max_tokens" and answer.strip():
+                answer = f"{answer}\n\n{CUT_SHORT_NOTICE}"
+            # The API also rejects an empty assistant turn, hence the placeholder.
+            text = answer if answer.strip() else "(no answer)"
+            messages.append({"role": "assistant", "content": [{"type": "text", "text": text}]})
             return ConversationResult(
-                answer=response.text(), tools_used=tools_used, tool_calls=tool_calls, usage=usage
+                answer=answer, tools_used=tools_used, tool_calls=tool_calls, usage=usage
             )
+        messages.append({"role": "assistant", "content": _assistant_content(response.content)})
 
         results: list[dict[str, Any]] = []
         for use in tool_uses:
@@ -135,8 +156,10 @@ def run_conversation(
             results.append({"type": "tool_result", "tool_use_id": use.id, "content": content})
         messages.append({"role": "user", "content": results})
 
+    stopped = "(stopped: reached the tool-call limit without a final answer)"
+    messages.append({"role": "assistant", "content": [{"type": "text", "text": stopped}]})
     return ConversationResult(
-        answer="(stopped: reached the tool-call limit without a final answer)",
+        answer=stopped,
         tools_used=tools_used,
         tool_calls=tool_calls,
         usage=usage,

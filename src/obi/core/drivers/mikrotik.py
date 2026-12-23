@@ -529,6 +529,13 @@ def _ssl_wrapper(sock: socket.socket) -> ssl.SSLSocket:
     return ctx.wrap_socket(sock)
 
 
+#: Everything a read over an OPEN connection can raise. ``librouteros`` passes the socket's own
+#: errors through untouched, so a router that goes silent mid-read raises ``TimeoutError`` and one
+#: that drops the link ``ConnectionResetError`` — both ``OSError`` (as is ``ssl.SSLError``).
+#: Feature 142: catching only the library's types cost 183 whole dashboard cycles.
+_READ_ERRORS = (TrapError, LibRouterosError, OSError)
+
+
 def _is_auth_error(exc: Exception) -> bool:
     message = str(exc).lower()
     return any(marker in message for marker in _AUTH_MARKERS)
@@ -590,7 +597,7 @@ def _note_if_dead(lease: _Lease, exc: Exception) -> None:
     """Invalidate the lease only on a genuine connection death (not a benign per-read trap), so a
     session reconnects once for a dropped link but keeps a live connection for a protocol error."""
 
-    if isinstance(exc, (ConnectionClosed, FatalError)):
+    if isinstance(exc, (ConnectionClosed, FatalError, OSError)):
         lease.note_dead(exc)
 
 
@@ -693,7 +700,7 @@ class MikrotikDriver:
                 return ProbeResult(address, ProbeOutcome.UNIDENTIFIED, detail="no RouterOS data")
             device = map_device(address, identity, resource, routerboard)
             return ProbeResult(address, ProbeOutcome.IDENTIFIED, device=device)
-        except (TrapError, LibRouterosError) as exc:
+        except _READ_ERRORS as exc:
             _note_if_dead(lease, exc)
             return ProbeResult(address, ProbeOutcome.UNIDENTIFIED, detail=str(exc))
 
@@ -726,7 +733,7 @@ class MikrotikDriver:
                     notes=["no /system/resource data returned"],
                 )
             return map_status(device, resource, routerboard)
-        except (TrapError, LibRouterosError) as exc:
+        except _READ_ERRORS as exc:
             _note_if_dead(lease, exc)
             return DeviceStatus(device, Reachability.REACHABLE, notes=[f"partial read: {exc}"])
 
@@ -749,7 +756,7 @@ class MikrotikDriver:
             return []
         try:
             return [map_neighbor(dict(record)) for record in api.path("ip", "neighbor")]
-        except (TrapError, LibRouterosError) as exc:
+        except _READ_ERRORS as exc:
             _note_if_dead(lease, exc)
             return []
 
@@ -781,7 +788,7 @@ class MikrotikDriver:
                 map_ospf_neighbor(dict(record))
                 for record in api.path("routing", "ospf", "neighbor")
             ]
-        except (TrapError, LibRouterosError) as exc:
+        except _READ_ERRORS as exc:
             _note_if_dead(lease, exc)
             return []
 
@@ -810,7 +817,7 @@ class MikrotikDriver:
             rows = [mapper(dict(record)) for record in api.path(*path)]
             self._record(address, operation, start, error=None, items=len(rows))
             return rows
-        except (TrapError, LibRouterosError) as exc:
+        except _READ_ERRORS as exc:
             _note_if_dead(lease, exc)
             self._record(address, operation, start, error=_short(exc), items=0)
             return []
@@ -834,7 +841,7 @@ class MikrotikDriver:
             rows = [dict(record) for record in api.path("routing", "ospf", "lsa")]
             self._record(address, "read /routing/ospf/lsa", start, error=None, items=len(rows))
             return rows
-        except (TrapError, LibRouterosError) as exc:
+        except _READ_ERRORS as exc:
             _note_if_dead(lease, exc)
             self._record(address, "read /routing/ospf/lsa", start, error=_short(exc))
             return []
@@ -996,7 +1003,7 @@ class MikrotikDriver:
                     break
                 records.append(dict(record))
             return LiveReadResult(records=records, truncated=truncated)
-        except (TrapError, LibRouterosError) as exc:
+        except _READ_ERRORS as exc:
             _note_if_dead(lease, exc)
             return LiveReadResult(records=[], error=_short(exc))
 
@@ -1025,7 +1032,7 @@ class MikrotikDriver:
                 for i, sentence in enumerate(api("/ping", address=destination, count=count))
             ]
             return _aggregate_ping(probes)
-        except (TrapError, LibRouterosError) as exc:
+        except _READ_ERRORS as exc:
             return PingResult(0, 0, 0.0, error=_short(exc))
         finally:
             _safe_close(api)
@@ -1109,7 +1116,7 @@ class MikrotikDriver:
                     complete = True
         except TimeoutError:
             pass  # partial path; return what we gathered (complete=False)
-        except (TrapError, LibRouterosError) as exc:
+        except _READ_ERRORS as exc:
             return TraceResult(hops=[], error=_short(exc))
         finally:
             _safe_close(api)  # closing cancels the continuous command
@@ -1196,7 +1203,7 @@ class MikrotikDriver:
                     break
                 records.append(dict(sentence))
             return LiveReadResult(records=records, truncated=truncated)
-        except (TrapError, LibRouterosError) as exc:
+        except _READ_ERRORS as exc:
             _note_if_dead(lease, exc)
             return LiveReadResult(records=[], error=_short(exc))
 

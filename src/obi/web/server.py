@@ -31,6 +31,9 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import parse_qs
+
+from obi.web.auth import MAX_LOGIN_BODY_BYTES, WebAuth, is_cross_site, login_page
 
 if TYPE_CHECKING:  # the voice engine pulls the chat stack — keep the static server light
     from obi.core.audit import AuditRecorder
@@ -40,6 +43,7 @@ if TYPE_CHECKING:  # the voice engine pulls the chat stack — keep the static s
         DashSettings,
         LogsSettings,
         RadioSettings,
+        Secret,
         SnmpHistorySettings,
     )
     from obi.voice.web.turns import VoiceWebApp
@@ -438,6 +442,8 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
     # whole app config); `tool_recorder` is the process-singleton audit recorder (lazy WAL conn,
     # thread-shared) so every web tool run is captured with source="web". None ⇒ audit disabled.
     tool_recorder: AuditRecorder | None = None
+    # 142: the sign-in gate; every route but /healthz and /login passes through it.
+    auth: WebAuth
 
     # BaseHTTPRequestHandler writes access lines to stderr; route them to the obi logger.
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - stdlib signature
@@ -457,6 +463,11 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             # 081: the liveness probe for `obi web status`. Answered before any store/device/auth
             # path — cheap and always true while the serve loop is alive; no config needed.
             self._healthz(head_only=head_only)
+            return
+        if path == "/login":
+            self._login_page(head_only=head_only)
+            return
+        if not self._signed_in(path, head_only=head_only):
             return
         if path == "/voice.json":
             self._voice_json(head_only=head_only)
@@ -578,6 +589,88 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         if not head_only:
             self.wfile.write(body)
 
+    # --- 142: the sign-in gate ---
+
+    def _signed_in(self, path: str, *, head_only: bool = False) -> bool:
+        """Gate one request; when it is refused, the refusal has already been sent."""
+
+        if self.auth.allows(self.headers):
+            return True
+        if path in ("/", "/index.html"):
+            self.send_response(303)
+            self.send_header("Location", "/login")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return False
+        body = json.dumps({"error": "sign in required — reload the page"}).encode()
+        self.close_connection = True  # a refused POST leaves its body unread on the socket
+        self.send_response(401)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+        return False
+
+    def _login_page(self, message: str = "", *, status: int = 200, head_only: bool = False) -> None:
+        body = login_page(message)
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+
+    def _login(self) -> None:
+        """``POST /login``: exchange the shared password for the signed cookie."""
+
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > MAX_LOGIN_BODY_BYTES:
+            self.close_connection = True
+            self._login_page("Enter the password.", status=400)
+            return
+        form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
+        wait_s = self.auth.lockout_s()
+        if wait_s > 0:
+            self._audit_login("throttled")
+            self._login_page(
+                f"Too many wrong passwords. Try again in {int(wait_s) + 1} seconds.", status=429
+            )
+            return
+        if not self.auth.check_password((form.get("password") or [""])[0]):
+            self._audit_login("refused")
+            self._login_page("That password is not right.", status=403)
+            return
+        self._audit_login("ok")
+        self.send_response(303)
+        self.send_header("Location", "/")
+        self.send_header("Set-Cookie", self.auth.issue_cookie())
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def _audit_login(self, result: str) -> None:
+        """Record a sign-in attempt by outcome and address — never the password."""
+
+        from obi.core.audit import audit_scope, record_event
+
+        with audit_scope(self.tool_recorder, "web", "web-login"):
+            record_event(
+                "action",
+                summary=f"web sign-in {result}",
+                target=str(self.client_address[0]),
+                payload={"result": result},
+                outcome="ok" if result == "ok" else "error",
+            )
+
     def do_GET(self) -> None:  # noqa: N802 - stdlib naming
         self._respond(head_only=False)
 
@@ -586,6 +679,16 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib naming
         path = self.path.split("?", 1)[0]
+        if is_cross_site(self.headers):
+            # 142: another website is driving this browser. Refused before anything is read.
+            self.close_connection = True
+            self.send_error(403, "cross-site request refused")
+            return
+        if path == "/login":
+            self._login()
+            return
+        if not self._signed_in(path):
+            return
         if path == "/api/turn" and self.voice_app is not None:
             handle_turn_request(self, self.voice_app)
             return
@@ -625,6 +728,7 @@ def create_server(
     audit_settings: AuditSettings | None = None,
     radio_settings: RadioSettings | None = None,
     dash_settings: DashSettings | None = None,
+    password: Secret | None = None,
 ) -> ThreadingHTTPServer:
     """Build the TLS-wrapped, allowlisted server (not yet serving — caller runs it).
 
@@ -658,6 +762,7 @@ def create_server(
             "radio_settings": radio_settings,
             "dash_settings": dash_settings,
             "tool_recorder": tool_recorder,
+            "auth": WebAuth(password.reveal() if password is not None else None, state_dir),
         },
     )
     server = _QuietTLSServer((bind, port), handler)

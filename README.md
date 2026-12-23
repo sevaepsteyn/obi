@@ -27,6 +27,8 @@ network, with recorded chats replayed. It runs entirely in your browser.
 
 ![The workspace: typing mnemonics opens windows — links, metrics, OSPF, the dashboard, a router](docs/images/workspace-tour.gif)
 
+![The status board in the terminal: obi dash tui](docs/images/dashboard-tui.png)
+
 ## What it does
 
 <table>
@@ -65,6 +67,10 @@ network, with recorded chats replayed. It runs entirely in your browser.
 <td colspan="2" valign="top"><b>Voice and radio</b><br>Push-to-talk in the terminal and browser; a walkie-talkie station<br><sub>Guide: <a href="docs/guide/voice.md">voice</a>, <a href="docs/setup/radio.md">radio</a></sub></td>
 </tr>
 <tr>
+<td width="50%" valign="top"><b>Command line</b><br>Health, logs, metrics, config diffs and the audit trail as commands, with <code>--json</code> for scripts<br><sub>Guide: <a href="docs/guide/cli.md">cli</a></sub></td>
+<td width="50%"><a href="docs/guide/cli.md"><img src="docs/images/cli-health.png" alt="Command line"></a></td>
+</tr>
+<tr>
 <td width="50%" valign="top"><b>Web workspace</b><br>Multi-window browser terminal and a 2D link map<br><sub>Guide: <a href="docs/guide/web.md">web</a></sub></td>
 <td width="50%"><a href="docs/guide/web.md"><img src="docs/images/web-map.png" alt="Web workspace"></a></td>
 </tr>
@@ -80,12 +86,15 @@ network, with recorded chats replayed. It runs entirely in your browser.
 <td colspan="2" valign="top"><b>Watcher</b><br>Hourly LLM review of logs and metrics, findings to Slack<br><sub>Guide: <a href="docs/guide/watcher.md">watcher</a></sub></td>
 </tr>
 <tr>
-<td width="50%" valign="top"><b>Dashboard and paging</b><br>One status board, maintenance mode, pager alerts<br><sub>Guide: <a href="docs/guide/dashboard.md">dashboard</a>, <a href="docs/setup/paging.md">paging</a></sub></td>
+<td width="50%" valign="top"><b>Dashboard and paging</b><br>One status board, in the browser or full-screen in the terminal; maintenance mode, pager alerts<br><sub>Guide: <a href="docs/guide/dashboard.md">dashboard</a>, <a href="docs/setup/paging.md">paging</a></sub></td>
 <td width="50%"><a href="docs/guide/dashboard.md"><img src="docs/images/dashboard.png" alt="Dashboard and paging"></a></td>
 </tr>
 <tr>
 <td width="50%" valign="top"><b>Audit trail</b><br>Every query, tool call and write, full-text searchable<br><sub>Guide: <a href="docs/guide/audit.md">audit</a></sub></td>
 <td width="50%"><a href="docs/guide/audit.md"><img src="docs/images/audit-trail.png" alt="Audit trail"></a></td>
+</tr>
+<tr>
+<td colspan="2" valign="top"><b>Local stores</b><br>Verified archives, hourly metric rollups and log rotation<br><sub>Guide: <a href="docs/guide/stores.md">stores</a></sub></td>
 </tr>
 <tr>
 <td colspan="2" valign="top"><b>Services</b><br>Run the web, Slack, radio and mesh daemons under launchd<br><sub>Guide: <a href="docs/guide/services.md">services</a></sub></td>
@@ -130,6 +139,8 @@ uv run obi routeros discover        # crawl from the seeds, write the inventory
 uv run obi status                   # live health for every device in it
 uv run obi chat "which devices have the highest CPU?"
 ```
+
+The [command-line tour](docs/guide/cli.md) shows what the rest looks like.
 
 Each other feature adds its own config section; its guide lists the keys. `obi --help` and
 `obi <command> --help` describe every command.

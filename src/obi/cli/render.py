@@ -617,7 +617,7 @@ def _render_icmp_status(states: list[DeviceState], now_us: int, console: Console
 
 _DASH_STATE_CELL = {
     "green": "[green]green[/green]",
-    "stale": "[dim]stale[/dim]",
+    "stale": "[magenta]stale[/magenta]",
     "yellow": "[yellow]yellow[/yellow]",
     "red": "[red]red[/red]",
 }
@@ -637,7 +637,7 @@ def _render_dash_board(board: Board, now_us: int, console: Console) -> None:
     console.print(f"Status: {rollup}  (evaluated {_fmt_uptime(int(age_s))} ago)")
     # 135: the standing maintenance banner — no expiry, so it must never be out of sight.
     if board.maintenance is not None:
-        console.print(f"[magenta]MAINT:[/magenta] {escape(board.maintenance.line())}")
+        console.print(f"[bold]MAINT:[/bold] {escape(board.maintenance.line())}")
 
     table = Table(title="Status dashboard", title_justify="left")
     for column in ("Tile", "State", "Items", "Attention"):

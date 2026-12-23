@@ -34,6 +34,9 @@ _EXPECTED = {
     # feature 118: the 095 status-dashboard board — a contacts-nothing local read, the
     # primary overall-status answer.
     "dash_status",
+    "status_history",
+    # feature 145: recorded incidents, local read.
+    "incidents_search",
     # feature 110: BRC weather from the local snapshot store — a contacts-nothing read.
     "weather_forecast",
     # feature 112: gate travel times + gate status from the local traffic store — same class.

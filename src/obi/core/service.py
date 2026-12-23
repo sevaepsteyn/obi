@@ -54,6 +54,7 @@ class ServiceKind(Enum):
     SLACK = "slack"
     WEB = "web"
     RADIO = "radio"
+    INCIDENTS = "incidents"
 
 
 def _state_dir() -> Path:
@@ -113,6 +114,17 @@ def radio_spec() -> ServiceSpec:
     )
 
 
+def incidents_spec() -> ServiceSpec:
+    # feature 145: groups failures into incidents; stage "silent" records and sends nothing.
+    return ServiceSpec(
+        name="incidents",
+        label="com.obi.incidents",
+        verb=("incidents", "run"),
+        log_path=_state_dir() / "incidents.log",
+        kind=ServiceKind.INCIDENTS,
+    )
+
+
 def spec_for(name: str) -> ServiceSpec:
     if name == "slack":
         return slack_spec()
@@ -120,11 +132,13 @@ def spec_for(name: str) -> ServiceSpec:
         return web_spec()
     if name == "radio":
         return radio_spec()
+    if name == "incidents":
+        return incidents_spec()
     raise ServiceError(f"unknown service {name!r}")  # pragma: no cover — CLI passes a known name
 
 
 def all_specs() -> list[ServiceSpec]:
-    return [slack_spec(), web_spec(), radio_spec()]
+    return [slack_spec(), web_spec(), radio_spec(), incidents_spec()]
 
 
 # --------------------------------------------------------------------------------------------------
@@ -447,51 +461,111 @@ class HeartbeatRecord:
     pid: int
     connected: bool
     ts: float
+    # feature 139: when the current ``connected`` value began. Absent in pre-139 files.
+    since: float | None = None
 
 
 class Heartbeat:
-    """The listener's liveness beacon: an atomically-written JSON file refreshed while connected.
+    """A service's liveness beacon: an atomically-written JSON file refreshed while running.
 
     ``obi slack status`` reads it to tell "actually connected" from "process alive but wedged",
     independent of DM traffic. Optional in the listener (absent ⇒ no file; tests unaffected).
+
+    feature 139: the beacon carries the service's real connection state. A service that tracks
+    one reports it through :meth:`set_connected`; a service that never calls it (the radio
+    station) beats ``connected: true`` for as long as it runs, exactly as before.
     """
 
-    def __init__(self, path: Path, *, name: str, interval: float = HEARTBEAT_INTERVAL) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        name: str,
+        interval: float = HEARTBEAT_INTERVAL,
+        report_ttl: float | None = None,
+    ) -> None:
         self._path = path
         self._name = name
         self._interval = interval
+        # feature 139: with a TTL, "connected" is only beaten while set_connected() reports keep
+        # arriving — if the service's own check loop stops, the beacon says so instead of
+        # repeating its last good news forever. None (radio) ⇒ no expiry, the pre-139 behaviour.
+        self._report_ttl = report_ttl
+        self._reported_at = time.monotonic()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        # set_connected() runs on the service's thread while _loop beats on its own: the lock
+        # keeps (state, since) consistent and the tmp-file write/replace from interleaving.
+        self._lock = threading.Lock()
+        self._connected = True
+        self._since = time.time()
 
-    def _write(self, *, connected: bool) -> None:
+    def _write(self) -> None:
+        """Write the current state. Caller holds ``_lock``."""
+
         self._path.parent.mkdir(parents=True, exist_ok=True)
         record = {
             "name": self._name,
             "pid": os.getpid(),
-            "connected": connected,
+            "connected": self._connected,
             "ts": time.time(),
+            "since": self._since,
         }
         tmp = self._path.with_name(self._path.name + ".tmp")
         tmp.write_text(json.dumps(record), encoding="utf-8")
         os.replace(tmp, self._path)  # atomic — status never reads a torn file
 
+    def _set(self, connected: bool) -> bool:
+        """Adopt ``connected``; True when that changed the state. Caller holds ``_lock``."""
+
+        if connected == self._connected:
+            return False
+        self._connected = connected
+        self._since = time.time()
+        return True
+
     def start(self) -> None:
-        self._write(connected=True)
+        with self._lock:
+            self._connected = True
+            self._since = time.time()
+            self._reported_at = time.monotonic()
+            self._write()
         self._thread = threading.Thread(target=self._loop, name="obi-heartbeat", daemon=True)
         self._thread.start()
+
+    def set_connected(self, connected: bool) -> None:
+        """Report the service's real connection state (feature 139).
+
+        A change is written at once, so status is right within one caller poll rather than one
+        beat; a repeat of the current state writes nothing and keeps ``since``.
+        """
+
+        with self._lock:
+            self._reported_at = time.monotonic()
+            if self._set(connected):
+                # a transient filesystem error must never kill the listener
+                with contextlib.suppress(OSError):
+                    self._write()
 
     def _loop(self) -> None:
         while not self._stop.wait(self._interval):
             # a transient filesystem error must never kill the listener
-            with contextlib.suppress(OSError):
-                self._write(connected=True)
+            with self._lock, contextlib.suppress(OSError):
+                if (
+                    self._report_ttl is not None
+                    and time.monotonic() - self._reported_at > self._report_ttl
+                ):
+                    self._set(False)  # the service stopped reporting: no longer vouch for it
+                self._write()
 
     def stop(self) -> None:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
-        with contextlib.suppress(OSError):
-            self._write(connected=False)
+        with self._lock:
+            self._set(False)
+            with contextlib.suppress(OSError):
+                self._write()
 
 
 def read_heartbeat(path: Path) -> HeartbeatRecord | None:
@@ -500,7 +574,7 @@ def read_heartbeat(path: Path) -> HeartbeatRecord | None:
     except (OSError, ValueError):
         return None
     try:
-        return HeartbeatRecord(
+        record = HeartbeatRecord(
             name=str(data["name"]),
             pid=int(data["pid"]),
             connected=bool(data["connected"]),
@@ -508,12 +582,20 @@ def read_heartbeat(path: Path) -> HeartbeatRecord | None:
         )
     except (KeyError, TypeError, ValueError):
         return None
+    since = data.get("since")
+    # bool is an int subclass; a stray true/false is not a timestamp
+    if isinstance(since, int | float) and not isinstance(since, bool):
+        record.since = float(since)
+    return record
 
 
 @dataclass
 class SlackLiveness:
     state: str  # "connected" | "wedged" | "disconnected" | "unknown"
     age_s: float | None
+    # feature 139: how long a RUNNING service has been disconnected. Only set while the beacon
+    # is fresh — a stopped service's last record says nothing about "for how long" worth showing.
+    down_s: float | None = None
 
 
 def interpret_heartbeat(
@@ -526,7 +608,10 @@ def interpret_heartbeat(
         return SlackLiveness(state="unknown", age_s=None)
     age = max(0.0, now - record.ts)
     if not record.connected:
-        return SlackLiveness(state="disconnected", age_s=age)
+        down_s: float | None = None
+        if age <= stale_after and record.since is not None:
+            down_s = max(0.0, now - record.since)
+        return SlackLiveness(state="disconnected", age_s=age, down_s=down_s)
     if age > stale_after:
         return SlackLiveness(state="wedged", age_s=age)
     return SlackLiveness(state="connected", age_s=age)

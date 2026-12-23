@@ -69,6 +69,8 @@ uv run obi metrics status                                                       
 uv run obi metrics history --target core-gw-1 --metric ifHCInOctets --json | jq .
 ```
 
+![A day of uplink traffic and router CPU, as rates and sparklines](../images/cli-metrics.png)
+
 ### Behaviour and limits
 
 - Counter metrics are returned as **rates** from consecutive readings.
@@ -76,6 +78,17 @@ uv run obi metrics history --target core-gw-1 --metric ifHCInOctets --json | jq 
 - Any window is auto-bucketed (~60 buckets, avg/min/max) to stay readable.
 - **No backfill**: history is only as deep as the collector has been running (bounded by `retain`), and a missed cycle is a permanent gap.
 - SNMP credentials appear in no output, log, or audit record.
+
+### Hardware health (`obi health status`)
+
+The newest temperature, CPU, memory, optics and power-supply readings from the same store, breaches first. It uses the [watcher's thresholds](./watcher.md).
+
+```bash
+uv run obi health status                      # the whole fleet, worst first
+uv run obi health status --device core-gw-1   # every reading for one device
+```
+
+![obi health status: two breaching devices at the top of the fleet table](../images/cli-health.png)
 
 ### Scheduling
 

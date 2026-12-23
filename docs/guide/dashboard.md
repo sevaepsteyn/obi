@@ -2,7 +2,9 @@
 
 `obi dash` is one green/yellow/red board answering "is everything OK right now?". It is the fast, deterministic counterpart to the [watcher](./watcher.md)'s deeper hourly analysis: every read is read-only and no LLM is involved.
 
-![The board: one tile per signal, maintenance shown but not alerting](../images/dashboard.png)
+![The board in the browser: one tile per signal, maintenance shown but not alerting](../images/dashboard.png)
+
+![The same board in the terminal with `obi dash tui`, one tile expanded](../images/dashboard-tui.png)
 
 <sub>Screenshots from the demo: a fictional network, sanitized from real data.</sub>
 
@@ -16,7 +18,7 @@ A 1-minute cycle collects and judges five alerting signals, plus the display-onl
 | **netwatch** | Per-router netwatch state from live table reads: up/down plus loss derived from the test counters. A probe upgraded to `type=icmp` contributes real latency automatically. |
 | **ping** | Reference latency to 8.8.8.8 / 1.1.1.1, measured *from* the border router. |
 | **internet** | Uplink utilization in both directions vs provisioned capacity, from the 5-minute metrics store (labeled as such). |
-| **pipeline** | Whether obi's own collectors are writing. |
+| **pipeline** | Whether obi's own collectors are writing, and (with `[slack]` set) whether the Slack listener is connected. The `slack-listener` row turns red, and pages, once the listener has been down for 5 minutes. That's longer than the listener takes to restart itself, so an outage it fixes on its own never pages. A listener stopped with `obi slack stop` stays yellow. |
 
 `stale` is a first-class state: it outranks green and never pages, so a dead feed can't leave a green wall.
 
@@ -53,11 +55,28 @@ The dash cycle absorbs the ICMP collector cron: it runs the same sweep in-proces
 
 ## Reading the board
 
-- `obi dash show` in the terminal.
+- `obi dash show` prints it once in the terminal ([picture](./cli.md#is-everything-ok)).
+- `obi dash tui` keeps it open full-screen in the terminal, updating as each cycle writes. It reads the board file directly, so it works over SSH and with the web server down.
 - The **DASH** widget in the [web workspace](./web.md), self-refreshing every 60 s.
 - `?w=dash` as a full-screen wall display.
 
 A board older than 3 minutes renders stale everywhere.
+
+In the web widget and `obi dash tui`, a collapsed tile lists its first three problems and names what is in maintenance. A tile of three items or fewer, all healthy and none in maintenance, lists its items instead, so the ping and uplink numbers are always in view.
+
+Keys and mouse in `obi dash tui`:
+
+| Input | Action |
+| --- | --- |
+| arrows or `h` `j` `k` `l` | select a tile |
+| Enter or Space | expand or collapse it (expanded shows every item, with full details) |
+| `a` | expand or collapse all |
+| PgUp/PgDn, `K`/`J`, Home/End | scroll by page, by line, to either end |
+| click | select a tile and expand or collapse it |
+| mouse wheel | scroll |
+| `q` or Ctrl-C | quit |
+
+While it's open, the terminal sends mouse clicks to obi. To select text, hold Option in iTerm2, Fn in Terminal.app, or Shift in most other terminals while dragging.
 
 ## Pager
 
@@ -73,6 +92,22 @@ While the pager is enabled, `obi watch run` automatically skips its hourly ICMP 
 Neither tile can alert. They are absent from the pager's signal list, and naming one in `[dash.pager] signals` is a config error, not a way to opt in.
 
 The mesh tile never transmits: it reads the node table passively and position history from disk, never the locate path. Its serial read runs every `read_interval` (5 m) rather than every cycle, because the mesh port is exclusive-access and `obi mesh locate` needs it. Each tile is omitted entirely when its subsystem isn't configured.
+
+
+## Status history
+
+The board shows the present. Every state change on it is also kept, permanently, in `history.db` beside `board.json`:
+
+```bash
+uv run obi dash history                       # everything that changed in the last day
+uv run obi dash history relay --since 3d      # one site, device or link
+uv run obi dash history --since 2026-08-30T22:00 --until 2026-08-31T02:00
+```
+
+- Each line gives the time, the old and new state, and how long the old state lasted. Items already unhealthy when the window opened are listed first.
+- Periods when the dashboard was not running are named: changes in them are unknown, not absent.
+- Chat, the watcher and MCP clients search the same history through `status_history`. No device is contacted.
+- If history cannot be written, the board and pager carry on, and the board shows a note.
 
 ## Maintenance mode
 

@@ -299,6 +299,16 @@ class Maintenance:
         )
 
 
+def read_settings(config_path: Path) -> MaintenanceSettings | None:
+    """Only the ``[maintenance]`` section, read again by a long-running service (feature 145)."""
+
+    try:
+        with config_path.open("rb") as handle:
+            return parse_maintenance(tomllib.load(handle).get("maintenance"))
+    except Exception:  # noqa: BLE001 — the caller keeps the last good settings
+        return None
+
+
 def read_radio_maintenance(config_path: Path) -> str | None:
     """The radio station's runtime check (research D8): is ``radio`` declared in maintenance?
 

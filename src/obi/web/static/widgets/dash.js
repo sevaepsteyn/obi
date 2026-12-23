@@ -66,6 +66,14 @@ export function partitionItems(items) {
   return { problems, maint, ok };
 }
 
+// What a collapsed tile lists: the first problems, or, for a small tile with nothing wrong and
+// nothing in maintenance, its items (an uplink's or a ping's numbers matter when healthy too).
+export const COLLAPSED_ITEMS = 3;
+export function collapsedItems({ problems, maint, ok }) {
+  if (!problems.length && !maint.length && ok.length <= COLLAPSED_ITEMS) return ok;
+  return problems.slice(0, COLLAPSED_ITEMS);
+}
+
 // The standing banner text — the browser twin of MaintenanceSummary.line() (Python).
 export function maintenanceLine(summary) {
   if (!summary) return null;
@@ -129,10 +137,10 @@ export async function mount(host, ctx) {
     el.appendChild(head);
 
     const open = expanded.has(tile.signal);
-    // Expanded: everything (maintenance rows dimmed, after the problems). Collapsed: the
-    // first problems, plus one dim "maintenance (n)" line so planned work is never hidden.
+    // Expanded: everything (maintenance rows dimmed, after the problems). Collapsed: see
+    // collapsedItems, plus one dim "maintenance (n)" line so planned work is never hidden.
     const items = [...problems, ...maint, ...ok];
-    const shown = open ? items : problems.slice(0, 3);
+    const shown = open ? items : collapsedItems({ problems, maint, ok });
     if (shown.length || maint.length) {
       const list = document.createElement('div');
       list.className = 'dash-items';

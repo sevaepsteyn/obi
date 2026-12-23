@@ -41,6 +41,11 @@ def test_radio_toolset_is_the_registry_minus_exclusions() -> None:
     assert set(RADIO_OPERATOR_TOOL_NAMES) == {tool.name for tool in build_operator_tools()} - {
         "audit_query",
         "radio_call",
+        # status_history (feature 144): an account of an outage does not fit one spoken breath,
+        # and the radio already has dash_status for the present.
+        "status_history",
+        # incidents_search (feature 145): the same reason.
+        "incidents_search",
     }
 
 

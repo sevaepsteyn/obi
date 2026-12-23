@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Sequence
+from pathlib import Path
 
 # The shared home for the alias each store re-exports so callers can catch store failures without
 # importing sqlite3 themselves.
@@ -63,3 +64,14 @@ def apply_schema(
             conn.execute(f"PRAGMA user_version = {target}")
             version = target
     return version
+
+
+def vacuum(db_path: Path) -> None:
+    """Rewrite a store without its free pages (feature 143). Blocks writers while it runs."""
+
+    conn = sqlite3.connect(str(db_path), timeout=60.0, isolation_level=None)
+    try:
+        conn.execute("VACUUM")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()

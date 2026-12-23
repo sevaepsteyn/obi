@@ -29,6 +29,7 @@ _SECTION = SimpleNamespace(
 EXPECTED = {
     "weather_forecast": ("weather",),
     "gate_traffic": ("traffic",),
+    "incidents_search": ("incidents",),
     "playa_locate": ("brc",),
     "backbone_rf_health": ("victoria",),
     "victoria_query": ("victoria",),
@@ -40,7 +41,7 @@ EXPECTED = {
     "wled_revert": ("wled",),
 }
 
-SECTIONS = ("weather", "traffic", "brc", "victoria", "meshtastic", "wled")
+SECTIONS = ("incidents", "weather", "traffic", "brc", "victoria", "meshtastic", "wled")
 
 
 def _config(**present: bool) -> SimpleNamespace:

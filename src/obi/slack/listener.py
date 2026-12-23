@@ -9,18 +9,30 @@ absent. Ctrl-C / SIGTERM stop the listener cleanly (the kill switch, FR-013).
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
+import select
 import signal
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
+from typing import TYPE_CHECKING, Any, Protocol
 
 from obi.chat.session import ChatRuntime
 from obi.core.audit import recorder_from_config
 from obi.core.config import Config
 from obi.slack.handler import SlackHandler
+from obi.slack.liveness import (
+    DRAIN_TIMEOUT,
+    EXIT_CONNECTION_LOST,
+    POLL_INTERVAL,
+    RECONNECT_GRACE,
+    ConnectionWatch,
+    SessionProbe,
+)
 
 if TYPE_CHECKING:
     from obi.core.service import Heartbeat
@@ -30,6 +42,47 @@ logger = logging.getLogger("obi")
 # Bound concurrent answers so one slow live-read/model call can't block others, while capping
 # concurrent device load and model spend (research §7).
 MAX_WORKERS = 4
+
+
+class _StopEvent(Protocol):
+    """The slice of ``threading.Event`` the serve loop needs (tests drive a fake clock with it)."""
+
+    def wait(self, timeout: float | None = None) -> bool: ...
+
+
+class _SignalStop:
+    """A stop flag that is safe to set from a signal handler and wakes the serve loop at once.
+
+    ``threading.Event.set()`` takes a non-reentrant lock that ``Event.wait()`` also takes, and a
+    Python signal handler runs on the main thread between bytecodes — so a signal landing while
+    the main thread is inside ``wait()`` could block on itself. The serve loop enters ``wait()``
+    every few seconds for the life of the process, so this uses a pipe instead: ``set()`` is a
+    flag plus one non-blocking ``os.write`` (no locks), and ``wait()`` sleeps in ``select``.
+    """
+
+    def __init__(self) -> None:
+        self._flag = False
+        self._r, self._w = os.pipe()
+        os.set_blocking(self._w, False)
+
+    def set(self) -> None:
+        self._flag = True
+        # pipe full or closed: the flag alone still stops the loop
+        with contextlib.suppress(OSError):
+            os.write(self._w, b"x")
+
+    def is_set(self) -> bool:
+        return self._flag
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if not self._flag:
+            select.select([self._r], [], [], timeout)
+        return self._flag
+
+    def close(self) -> None:
+        for fd in (self._r, self._w):
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def _extract_event(payload: Any) -> dict[str, Any] | None:
@@ -324,7 +377,19 @@ class SlackListener:
             ),
         )
         executor = ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="obi-slack")
-        stop = threading.Event()
+        stop = _SignalStop()
+        # feature 139: answers still being composed, so a connection-lost exit can give them a
+        # bounded time to finish. Added on the SDK's dispatch thread, discarded on workers.
+        in_flight: set[Future[Any]] = set()
+        in_flight_lock = threading.Lock()
+
+        def _forget(future: Future[Any]) -> None:
+            with in_flight_lock:
+                in_flight.discard(future)
+
+        def _pending() -> list[Future[Any]]:
+            with in_flight_lock:
+                return list(in_flight)
 
         def _on_request(sm_client: Any, req: Any) -> None:
             # Only events_api envelopes carry questions; ack first (Slack retries un-acked ones),
@@ -334,7 +399,10 @@ class SlackListener:
             sm_client.send_socket_mode_response(SocketModeResponse(envelope_id=req.envelope_id))
             event = _extract_event(req.payload)
             if event is not None:
-                executor.submit(handler.handle_event, event)
+                future = executor.submit(handler.handle_event, event)
+                with in_flight_lock:
+                    in_flight.add(future)
+                future.add_done_callback(_forget)
 
         client.socket_mode_request_listeners.append(_on_request)
 
@@ -352,6 +420,7 @@ class SlackListener:
         except Exception as exc:  # noqa: BLE001 — connect failure ⇒ degrade clearly (FR-010)
             logger.error("could not connect to Slack", extra={"detail": str(exc)})
             executor.shutdown(wait=False, cancel_futures=True)
+            stop.close()
             return 3
 
         logger.info(
@@ -364,18 +433,92 @@ class SlackListener:
                 "paging_channels": len(paging_channels),
             },
         )
-        if self._heartbeat is not None:
-            self._heartbeat.start()  # feature 081: beat while connected, so `slack status` can tell
+        session_probe = SessionProbe(client)
+        code = 0
         try:
-            stop.wait()
+            code = self._serve(
+                probe=lambda: session_probe(time.time()),
+                stop=stop,
+                pending=_pending,
+            )
         except KeyboardInterrupt:  # pragma: no cover — belt-and-suspenders alongside the signal
             pass
         finally:
-            if self._heartbeat is not None:
-                self._heartbeat.stop()  # marks disconnected ⇒ `status` shows "not connected"
-            try:
-                client.close()
-            except Exception:  # noqa: BLE001
-                logger.warning("error closing the Socket Mode client")
+            # 139: on a connection-lost exit the client is NOT closed. close() joins the SDK's
+            # monitor and worker threads with no timeout, and a thread wedged in a reconnect is
+            # exactly what we may be escaping — the caller ends the process instead (hard_exit).
+            if code != EXIT_CONNECTION_LOST:
+                try:
+                    client.close()
+                except Exception:  # noqa: BLE001
+                    logger.warning("error closing the Socket Mode client")
             executor.shutdown(wait=False, cancel_futures=True)
-        return 0
+            stop.close()
+        return code
+
+    def _serve(
+        self,
+        *,
+        probe: Callable[[], bool],
+        stop: _StopEvent,
+        pending: Callable[[], list[Future[Any]]],
+        poll: float = POLL_INTERVAL,
+        grace: float = RECONNECT_GRACE,
+        drain: float = DRAIN_TIMEOUT,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> int:
+        """Serve until stopped or until the connection is lost for good; return the exit code.
+
+        feature 139. Runs on the main thread, which is otherwise idle and independent of every
+        SDK thread, so nothing the client library does (or stops doing) can silence this check.
+        Every ``poll`` seconds: ask ``probe`` whether the session is really working, log each
+        loss/restoration once, mirror the state into the liveness beacon, and — once an outage
+        has lasted longer than ``grace`` — give in-flight answers up to ``drain`` seconds and
+        return :data:`EXIT_CONNECTION_LOST` so the supervisor starts a fresh listener. A blip
+        the SDK heals within ``grace`` never exits. A deliberate stop returns 0.
+        """
+
+        watch = ConnectionWatch(grace=grace)
+        heartbeat = self._heartbeat
+        if heartbeat is not None:
+            heartbeat.start()  # feature 081: beat while running, so `slack status` can tell
+        try:
+            while not stop.wait(poll):
+                try:
+                    connected = bool(probe())
+                except Exception:  # noqa: BLE001 — a failing check is "not connected"
+                    connected = False
+                now = clock()
+                transition = watch.observe(connected, now)
+                if transition == "lost":
+                    # INFO, not WARNING: a server-initiated close the SDK repairs within a few
+                    # seconds is routine. The line that matters is the ERROR below.
+                    logger.info("slack connection lost")
+                elif transition == "restored":
+                    logger.info(
+                        "slack connection restored",
+                        extra={"down_s": round(watch.last_outage_s, 1)},
+                    )
+                if heartbeat is not None:
+                    # Every check, not just transitions: the beacon only says "connected" while
+                    # these reports keep arriving (writes happen on change only).
+                    heartbeat.set_connected(connected)
+                if watch.expired(now):
+                    waiting = pending()
+                    logger.error(
+                        "slack connection not restored; exiting for supervisor restart",
+                        extra={
+                            "down_s": round(watch.down_for(now), 1),
+                            "grace_s": grace,
+                            "in_flight": len(waiting),
+                        },
+                    )
+                    if waiting:
+                        # Replies post over the Web API, which can still work while the
+                        # listening socket is down (it did on 2026-11-19) — let them land.
+                        wait_futures(waiting, timeout=drain)
+                    return EXIT_CONNECTION_LOST
+            return 0
+        finally:
+            if heartbeat is not None:
+                heartbeat.stop()  # marks disconnected ⇒ `status` shows "not connected"

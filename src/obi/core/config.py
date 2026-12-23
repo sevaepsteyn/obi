@@ -405,6 +405,22 @@ class SiteSettings:
 
 
 @dataclass
+class StoresSettings:
+    """Optional local-store maintenance (feature 143), parsed from ``[stores]``.
+
+    Its PRESENCE hands every deletion of metrics and audit rows to ``obi store compact``, which
+    archives first: metrics ingest and the audit recorder then stop pruning by themselves.
+    ``logs_days = 0`` keeps all syslog in the store.
+    """
+
+    archive_dir: Path
+    metrics_raw_days: int = 14
+    audit_days: int = 90
+    logs_days: int = 180
+    text_log_mb: int = 20
+
+
+@dataclass
 class WeatherSettings:
     """Optional BRC weather collector settings (feature 110), parsed from ``[weather]``.
 
@@ -422,6 +438,30 @@ class WeatherSettings:
     place_name: str | None = None
     timeout_s: float = 20.0
     retention_days: int = 120
+
+
+def default_incidents_db_path() -> Path:
+    """``$XDG_STATE_HOME/obi/incidents.db`` (``~/.local/state`` default), feature 145."""
+
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(Path.home(), ".local", "state")
+    return Path(base) / "obi" / "incidents.db"
+
+
+@dataclass
+class IncidentsSettings:
+    """The incident service (feature 145), from ``[incidents]``. Absent ⇒ off.
+
+    ``live_collectors`` are the syslog hosts whose combined file ``live_log`` obi follows over SSH
+    as ``ssh_user`` (reading only); without them events arrive with the log sync, minutes later.
+    """
+
+    stage: str = "silent"
+    home_site: str = ""
+    live_log: str = ""
+    live_collectors: tuple[str, ...] = ()
+    ssh_user: str = ""
+    db_path: Path = field(default_factory=default_incidents_db_path)
+    extra_links: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass
@@ -818,6 +858,8 @@ class WebSettings:
     ground_overrides: dict[str, float] = field(default_factory=dict)
     port: int = 8443
     bind: str = "0.0.0.0"
+    # 142: the shared sign-in password. None ⇒ no sign-in (web/auth.py).
+    password: Secret | None = None
     # 031: states whose GNIS gazetteer names the peak labels; empty = peaks omitted
     # (named in the export summary), never an error. Live network: ["NV"].
     gnis_states: list[str] = field(default_factory=list)
@@ -889,6 +931,7 @@ class SnmpHistorySettings:
     profiles: list[str] = field(default_factory=lambda: ["interfaces", "system"])
     retain_days: int = 90
     query_buckets: int = 60
+    prune: bool = True  # 143: False when [stores] owns deletion
 
 
 @dataclass
@@ -1119,7 +1162,7 @@ class ChatSettings:
 
     api_key: Secret | None = None
     model: str = "claude-sonnet-5"
-    max_tokens: int = 1024
+    max_tokens: int = 2048  # 144: a multi-source account does not fit in 1024
     # feature 008: optional operator-provided network-context document. Its free-form content is
     # injected into the chat system prompt as interpretation-only background (chat/context.py).
     # A path, not a secret; absent ⇒ chat is unchanged. Validity is decided at load time, so a
@@ -1200,6 +1243,7 @@ class AuditSettings:
     enabled: bool = True
     db_path: Path = field(default_factory=default_audit_db_path)
     retention_days: int = 90
+    prune: bool = True  # 143: False when [stores] owns deletion
     max_payload_bytes: int = 500_000
 
 
@@ -1720,6 +1764,7 @@ class Config:
     # optional — `obi weather run` works with all-defaults); a capability like [icmp], so it does
     # NOT satisfy the ">=1 source" gate. Absent ⇒ defaults; no watch pass exists for it.
     weather: WeatherSettings | None = None
+    stores: StoresSettings | None = None  # feature 143
     # feature 112: the BRC gate-traffic collector. Additive and optional ([traffic] section
     # optional — `obi traffic run` works with all-defaults); a capability like [weather], so it
     # does NOT satisfy the ">=1 source" gate. Absent ⇒ defaults; no watch pass exists for it.
@@ -1736,6 +1781,8 @@ class Config:
     meshtastic: MeshtasticSettings | None = None
     # feature 135: absent section ⇒ empty declaration (nothing in maintenance).
     maintenance: MaintenanceSettings = field(default_factory=MaintenanceSettings)
+    # feature 145: event-driven incidents; None ⇒ off
+    incidents: IncidentsSettings | None = None
 
 
 def default_config_path() -> Path:
@@ -2046,7 +2093,7 @@ def load_config(path: Path) -> Config:
     chat = ChatSettings(
         api_key=Secret(str(chat_data["api_key"])) if chat_data.get("api_key") else None,
         model=str(chat_data.get("model", "claude-sonnet-5")),
-        max_tokens=int(chat_data.get("max_tokens", 1024)),
+        max_tokens=int(chat_data.get("max_tokens", 2048)),
         context_file=(
             Path(str(chat_data["context_file"])).expanduser()
             if chat_data.get("context_file")
@@ -2118,6 +2165,11 @@ def load_config(path: Path) -> Config:
     icmp = _parse_icmp(data.get("icmp"))
     maintenance = parse_maintenance(data.get("maintenance"))
     weather = _parse_weather(data.get("weather"))
+    stores = _parse_stores(data.get("stores"))
+    if stores is not None:  # 143: only `obi store compact` deletes, and it archives first
+        audit.prune = False
+        if snmp is not None and snmp.history is not None:
+            snmp.history.prune = False
     traffic = _parse_traffic(data.get("traffic"))
     brc = _parse_brc(data.get("brc"))
     playa = _parse_playa(data.get("playa"))
@@ -2155,6 +2207,12 @@ def load_config(path: Path) -> Config:
             "[dash.status_band] enabled is true but no [wled.segments.<device>] layout is "
             "declared — the reconciler needs to know which segments are the status bands"
         )
+
+    incidents = _parse_incidents(data.get("incidents"))
+    if incidents is not None and (logs is None or dash is None):
+        raise ConfigError("[incidents] needs both [logs] and [dash]")
+    if incidents is not None and not (incidents.home_site or (dash and dash.ping_router)):
+        raise ConfigError("[incidents] needs home_site (or [dash] ping_router)")
 
     paging = _parse_paging(data.get("paging"))
 
@@ -2221,6 +2279,7 @@ def load_config(path: Path) -> Config:
         paging=paging,
         wled=wled,
         weather=weather,
+        stores=stores,
         traffic=traffic,
         brc=brc,
         playa=playa,
@@ -2228,6 +2287,7 @@ def load_config(path: Path) -> Config:
         victoria=victoria,
         meshtastic=meshtastic,
         maintenance=maintenance,
+        incidents=incidents,
     )
 
 
@@ -2404,7 +2464,14 @@ def _parse_web(web_data: object) -> WebSettings:
     if layout_raw is not None and not isinstance(layout_raw, str):
         raise ConfigError(f"[web] ospf_layout_path must be a path string (got {layout_raw!r})")
     export_raw = web_data.get("export_path")
+    password_raw = web_data.get("password")
+    if password_raw is not None and (
+        not isinstance(password_raw, str) or len(password_raw.strip()) < 8
+    ):
+        # Never echo the value: this message reaches logs.
+        raise ConfigError("[web] password must be a string of at least 8 characters")
     return WebSettings(
+        password=Secret(password_raw) if password_raw is not None else None,
         export_path=(
             Path(str(export_raw)).expanduser() if export_raw else default_web_dir() / "links.json"
         ),
@@ -3192,6 +3259,74 @@ def _parse_site(data: object) -> SiteSettings:
     except Exception as exc:  # noqa: BLE001 - any zoneinfo failure is a config error
         raise ConfigError(f"[site] timezone {tz!r} is not a known IANA zone") from exc
     return SiteSettings(timezone=tz)
+
+
+def _parse_stores(stores_data: object) -> StoresSettings | None:
+    """Parse the optional ``[stores]`` section (feature 143); ``None`` if absent."""
+
+    if stores_data is None:
+        return None
+    if not isinstance(stores_data, dict):
+        raise ConfigError("[stores] must be a table")
+
+    def days(key: str, default: int, minimum: int) -> int:
+        value = stores_data.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            raise ConfigError(f"[stores] {key} must be a whole number >= {minimum} (got {value!r})")
+        return value
+
+    archive_raw = stores_data.get("archive_dir")
+    return StoresSettings(
+        archive_dir=(
+            Path(str(archive_raw)).expanduser()
+            if archive_raw
+            else default_metrics_db_path().parent / "archive"
+        ),
+        metrics_raw_days=days("metrics_raw_days", 14, 2),
+        audit_days=days("audit_days", 90, 1),
+        logs_days=days("logs_days", 180, 0),
+        text_log_mb=days("text_log_mb", 20, 1),
+    )
+
+
+_SSH_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
+
+
+def _parse_incidents(raw: object) -> IncidentsSettings | None:
+    """Parse the optional ``[incidents]`` section (feature 145); ``None`` if absent."""
+
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ConfigError("[incidents] must be a table")
+    stage = str(raw.get("stage", "silent"))
+    if stage != "silent":
+        raise ConfigError(f"[incidents] stage {stage!r} is not available yet; use \"silent\"")
+    collectors = raw.get("live_collectors", [])
+    if not isinstance(collectors, list):
+        raise ConfigError("[incidents] live_collectors must be a list of host names")
+    live_log, user = str(raw.get("live_log", "")), str(raw.get("ssh_user", ""))
+    if collectors and not (live_log.startswith("/") and user):
+        raise ConfigError("[incidents] live_collectors needs live_log (a full path) and ssh_user")
+    # These become ssh arguments: a name can never look like an option.
+    for name in [*collectors, *([user] if user else [])]:
+        if not _SSH_NAME.fullmatch(str(name)):
+            raise ConfigError(f"[incidents] {name!r} is not a valid host or user name")
+    links = []
+    for pair in raw.get("extra_links", []):
+        if not (isinstance(pair, list) and len(pair) == 2):
+            raise ConfigError('[incidents] extra_links entries are pairs, like ["hub", "office"]')
+        links.append((str(pair[0]).lower(), str(pair[1]).lower()))
+    db_raw = raw.get("db_path")
+    return IncidentsSettings(
+        stage=stage,
+        home_site=str(raw.get("home_site", "")).lower(),
+        live_log=live_log,
+        live_collectors=tuple(str(name) for name in collectors),
+        ssh_user=user,
+        db_path=Path(str(db_raw)).expanduser() if db_raw else default_incidents_db_path(),
+        extra_links=tuple(links),
+    )
 
 
 def _parse_weather(weather_data: object) -> WeatherSettings | None:

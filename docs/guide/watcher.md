@@ -22,6 +22,8 @@ Each cycle reads only the syslog rows ingested since the last run (see [logs.md]
 - It is a cloud-reasoning feature, a sibling of [`obi chat`](./chat.md). With no connectivity a cycle is a clean no-op.
 - The watermark is the monotonic ingest id, so a device with a skewed clock can't blind it.
 - If there are no new logs, the model is skipped entirely.
+- If the model is unreachable or its reply is cut off, the run is `degraded` and those lines are analyzed on the next run. Lines that fail three times with the model reachable are skipped, with a finding that says which.
+- Log text is passed to the model as untrusted data, never as instructions.
 - Findings are reviewed from the CLI; set `slack_notify = true` to also DM them to the operator.
 
 ```toml

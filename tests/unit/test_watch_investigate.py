@@ -67,5 +67,6 @@ def test_investigation_step_cap_enforced(tmp_path: Path) -> None:
     run = run_cycle(cfg, store, audit=_audit(cfg), now=NOW, llm_client=stub)
 
     assert run.llm_calls == 2  # investigation_max_steps + 1
-    assert run.outcome == "no_op"  # nothing was reported
+    # 142: no report is "not checked", never "nothing wrong".
+    assert run.outcome == "degraded" and "llm_incomplete" in run.conditions  # nothing was reported
     assert store.list_findings() == []

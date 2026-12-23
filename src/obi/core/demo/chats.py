@@ -447,7 +447,9 @@ def listings(cur: Curation, *, since: timedelta = timedelta(days=90)) -> list[Li
     return out
 
 
-def find(cur: Curation, rec: str, *, since: timedelta = timedelta(days=365)) -> Listing | None:
+def find(cur: Curation, rec: str, *, since: timedelta = timedelta(days=36500)) -> Listing | None:
+    """The recording with this exact id, however old: anything ``list`` can show must resolve."""
+
     return next((x for x in listings(cur, since=since) if x.rec_id == rec), None)
 
 

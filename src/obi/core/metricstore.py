@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import sqlite3
 import statistics
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -51,7 +51,34 @@ CREATE INDEX IF NOT EXISTS idx_samples_ts            ON samples(ts_us);
 # feature 059: ordered, run-once upgrades applied ON TOP OF the frozen v1 ``_SCHEMA`` above.
 # ``_MIGRATIONS[i]`` takes the store from version ``i + 1`` to ``i + 2``. Append here for every
 # schema change after v1 (e.g. ``"ALTER TABLE samples ADD COLUMN ..."``); never edit ``_SCHEMA``.
-_MIGRATIONS: tuple[str, ...] = ()
+_MIGRATIONS: tuple[str, ...] = (
+    # v2 (feature 143): hourly rollups of readings past the full-detail window. A device's history
+    # is rollups below ``compacted.through_us`` and samples at or above it, never both. ``avg``,
+    # ``lo`` and ``hi`` are over :func:`_points_for_series` points in raw units (rates for
+    # counters), NULL when the hour yielded none; ``last_*`` lets the next interval span the seam.
+    """
+    CREATE TABLE IF NOT EXISTS rollups (
+        device     TEXT    NOT NULL,
+        metric     TEXT    NOT NULL,
+        ifindex    TEXT    NOT NULL,
+        hour_us    INTEGER NOT NULL,
+        ifname     TEXT,
+        kind       TEXT    NOT NULL,
+        n          INTEGER NOT NULL,
+        avg        REAL,
+        lo         REAL,
+        hi         REAL,
+        last_ts_us INTEGER NOT NULL,
+        last_value INTEGER NOT NULL,
+        PRIMARY KEY (device, metric, ifindex, hour_us)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS compacted (
+        device     TEXT PRIMARY KEY,
+        first_us   INTEGER NOT NULL,
+        through_us INTEGER NOT NULL
+    ) WITHOUT ROWID;
+    """,
+)
 
 # SQLite stores integers as signed 8-byte; a value outside this range raises on insert. Counter64
 # only approaches 2**63 after ~9 exabytes on one interface without a reboot/wrap — practically
@@ -176,7 +203,7 @@ def coverage(conn: sqlite3.Connection) -> Coverage:
     ]
     return Coverage(
         total_readings=int(total or 0),
-        oldest_us=int(oldest) if oldest is not None else None,
+        oldest_us=oldest_us(conn) if oldest is not None else None,
         newest_us=int(newest) if newest is not None else None,
         devices=devices,
     )
@@ -230,7 +257,8 @@ def device_freshness(
     not filter by it. Returns ``[]`` for an empty/missing store.
 
     Cadence is measured on a **single representative series** — the ``(metric, ifindex)`` with the
-    most readings, which the collector writes once per cycle — not the raw distinct-``ts_us``.
+    most readings in the device's own latest data, which the collector writes once per cycle —
+    not the raw distinct-``ts_us``.
     One cycle emits several timestamps a few seconds apart (the ``system`` and ``interfaces`` polls
     land separately), so a raw distinct-timestamp median would collapse to that intra-cycle jitter
     instead of the true inter-cycle cadence.
@@ -241,59 +269,91 @@ def device_freshness(
     broken probe must not fabricate an "unreachable" alert).
     """
 
-    predicate = ""
-    params: list[object] = []
-    if exclude_metric_prefixes:
-        predicate = " WHERE " + " AND ".join("metric NOT LIKE ?" for _ in exclude_metric_prefixes)
-        params = [f"{p}%" for p in exclude_metric_prefixes]
-    try:
-        rows = conn.execute(
-            f"SELECT device, MAX(ts_us) FROM samples{predicate} GROUP BY device ORDER BY device",
-            params,
-        ).fetchall()
-    except sqlite3.OperationalError:
-        return []  # no samples table yet — treat as empty (never crash the caller)
-
     result: list[DeviceFreshness] = []
-    for device_row in rows:
-        if device_row[1] is None:  # device with no timestamped rows (defensive)
+    for device in devices(conn):  # index seeks; [] for a store with no schema
+        metrics = [
+            str(row[0])
+            for row in conn.execute(_DISTINCT_METRICS, {"device": device})
+            if not str(row[0]).startswith(tuple(exclude_metric_prefixes))
+        ]
+        newest: tuple[int, str] | None = None
+        for metric in metrics:
+            row = conn.execute(
+                "SELECT ts_us, address FROM samples WHERE device = ? AND metric = ? "
+                "ORDER BY ts_us DESC LIMIT 1",
+                (device, metric),
+            ).fetchone()
+            if row is not None and (newest is None or int(row[0]) > newest[0]):
+                newest = (int(row[0]), str(row[1]))
+        if newest is None:
             continue
-        device = str(device_row[0])
-        newest_us = int(device_row[1])
-        addr_row = conn.execute(
-            "SELECT address FROM samples WHERE device = ? AND ts_us = ? LIMIT 1",
-            (device, newest_us),
-        ).fetchone()
-        address = str(addr_row[0]) if addr_row and addr_row[0] is not None else None
-
-        # Representative series: the (metric, ifindex) the collector writes once per cycle, so its
-        # inter-reading spacing IS the cadence (not the mixed distinct-ts stream — see docstring).
-        rep = conn.execute(
-            "SELECT metric, ifindex FROM samples WHERE device = ? "
-            "GROUP BY metric, ifindex ORDER BY COUNT(*) DESC, metric, ifindex LIMIT 1",
-            (device,),
-        ).fetchone()
-        cadence_us: int | None = None
-        readings = 0
-        if rep is not None:
-            series = conn.execute(
-                "SELECT ts_us FROM samples WHERE device = ? AND metric = ? AND ifindex = ? "
-                "ORDER BY ts_us DESC LIMIT ?",
-                (device, rep[0], rep[1], _CADENCE_SAMPLES),
-            ).fetchall()
-            ts = [int(x[0]) for x in series]
-            readings = len(ts)
-            cadence_us = _median_gap_us(ts)
+        ts = _representative_ts(conn, device, metrics, newest_us=newest[0])
         result.append(
             DeviceFreshness(
                 device=device,
-                address=address,
-                newest_us=newest_us,
-                readings=readings,
-                cadence_us=cadence_us,
+                address=newest[1],
+                newest_us=newest[0],
+                readings=len(ts),
+                cadence_us=_median_gap_us(ts),
             )
         )
     return result
+
+
+#: The loose index scan of :data:`_DISTINCT_DEVICES`, one level down: one device's metric names.
+_DISTINCT_METRICS = """
+WITH RECURSIVE walk(name) AS (
+    SELECT MIN(metric) FROM samples WHERE device = :device
+    UNION ALL
+    SELECT (SELECT MIN(metric) FROM samples WHERE device = :device AND metric > walk.name)
+    FROM walk WHERE walk.name IS NOT NULL
+)
+SELECT name FROM walk WHERE name IS NOT NULL
+"""
+
+#: How much of a device's own latest data picks its representative series: a day, then a month,
+#: then everything. Each wider step runs only when the last found under two readings, i.e. for a
+#: device whose history is sparse and therefore cheap to read.
+_REPRESENTATIVE_LOOKBACKS_US: tuple[int | None, ...] = (
+    24 * 60 * 60 * 1_000_000,
+    30 * 24 * 60 * 60 * 1_000_000,
+    None,
+)
+
+
+def _representative_ts(
+    conn: sqlite3.Connection, device: str, metrics: Sequence[str], *, newest_us: int
+) -> list[int]:
+    """The newest ``_CADENCE_SAMPLES`` timestamps (descending) of ``device``'s fullest series.
+
+    Feature 142: "fullest" is judged over the device's own most recent data instead of its whole
+    history. Counting all of it was minutes of random reads per run and grew with the store.
+    """
+
+    best: tuple[int, str, str] | None = None
+    for lookback_us in _REPRESENTATIVE_LOOKBACKS_US:
+        floor_us = 0 if lookback_us is None else newest_us - lookback_us
+        for metric in metrics:
+            for ifindex, count in conn.execute(
+                "SELECT ifindex, COUNT(*) FROM samples "
+                "WHERE device = ? AND metric = ? AND ts_us >= ? GROUP BY ifindex",
+                (device, metric, floor_us),
+            ):
+                key = (-int(count), metric, str(ifindex))
+                if best is None or key < best:
+                    best = key
+        if best is not None and best[0] <= -2:
+            break
+    if best is None:
+        return []
+    return [
+        int(row[0])
+        for row in conn.execute(
+            "SELECT ts_us FROM samples WHERE device = ? AND metric = ? AND ifindex = ? "
+            "ORDER BY ts_us DESC LIMIT ?",
+            (device, best[1], best[2], _CADENCE_SAMPLES),
+        )
+    ]
 
 
 # --- query (history) --------------------------------------------------------------------------
@@ -423,26 +483,137 @@ def _floor_seconds(rows: list[tuple[int, int]]) -> float:
     return statistics.median(spacings) if spacings else 60.0
 
 
+@dataclass(frozen=True)
+class _Point:
+    """One plotted value: a single reading/interval, or an hour of them already summarized."""
+
+    ts_us: int
+    avg: float
+    lo: float
+    hi: float
+    n: int
+
+    def scaled(self, divisor: float) -> _Point:
+        return _Point(self.ts_us, self.avg / divisor, self.lo / divisor, self.hi / divisor, self.n)
+
+
+def _mean(points: Sequence[_Point]) -> float:
+    return sum(p.avg * p.n for p in points) / sum(p.n for p in points)
+
+
+@dataclass
+class _History:
+    """One series' stored history over a window: rolled-up hours, then full-detail readings."""
+
+    ifname: str | None
+    kind: str
+    rolled: list[_Point] = field(default_factory=list)
+    rows: list[tuple[int, int]] = field(default_factory=list)
+    seed: tuple[int, int] | None = None  # the last reading before ``rows``, if rolled up
+    last_rolled_us: int | None = None
+
+    @property
+    def is_rate(self) -> bool:
+        return self.kind in _COUNTER_KINDS
+
+    def points(self, divisor: float) -> list[_Point]:
+        rows = self.rows
+        if self.is_rate and self.seed is not None:
+            rows = [self.seed, *rows]
+        out = self.rolled + [
+            _Point(ts, y, y, y, 1) for ts, y in _points_for_series(rows, is_rate=self.is_rate)
+        ]
+        return out if divisor == 1.0 else [p.scaled(divisor) for p in out]
+
+
+def _through_us(conn: sqlite3.Connection, device: str) -> int:
+    """Where ``device``'s full detail begins; 0 when nothing of it has been rolled up."""
+
+    try:
+        row = conn.execute(
+            "SELECT through_us FROM compacted WHERE device = ?", (device,)
+        ).fetchone()
+    except sqlite3.OperationalError:  # a pre-143 store opened read-only
+        return 0
+    return int(row[0]) if row is not None else 0
+
+
+def _ifindex_order(ifindex: str) -> int:
+    """``CAST(ifindex AS INTEGER)``: '2' before '10', the device scalar ('') first."""
+
+    return int(ifindex) if ifindex.isascii() and ifindex.isdigit() else 0
+
+
+def _load_history(
+    conn: sqlite3.Connection,
+    *,
+    device: str,
+    metrics: Sequence[str],
+    since_us: int,
+    until_us: int,
+    iface_clause: str = "",
+    iface_params: Sequence[object] = (),
+) -> dict[tuple[str, str], _History]:
+    """The matching series keyed (metric, ifindex), in metric then interface order.
+
+    The ONE place rollups and samples meet (feature 143): below the device's boundary only rollups
+    are read, from it on only samples. An hour belongs to the window that contains its start.
+    """
+
+    marks = ", ".join("?" for _ in metrics)
+    through_us = _through_us(conn, device)
+    found: dict[tuple[str, str], _History] = {}
+    if through_us > since_us:
+        sql = (
+            "SELECT metric, ifindex, ifname, kind, hour_us, n, avg, lo, hi, last_ts_us, last_value "
+            f"FROM rollups WHERE device = ? AND metric IN ({marks}) "
+            f"AND hour_us >= ? AND hour_us < ?{iface_clause} ORDER BY metric, ifindex, hour_us"
+        )
+        params = [device, *metrics, since_us, min(until_us, through_us), *iface_params]
+        for metric, ifindex, ifname, kind, hour_us, n, avg, lo, hi, last_ts, last in conn.execute(
+            sql, params
+        ):
+            entry = found.setdefault((str(metric), str(ifindex)), _History(ifname, str(kind)))
+            if n:
+                entry.rolled.append(_Point(int(hour_us), avg, lo, hi, int(n)))
+            entry.last_rolled_us = int(last_ts)
+            entry.seed = (int(last_ts), int(last))
+    sql = (
+        "SELECT metric, ifindex, ifname, kind, ts_us, value FROM samples "
+        f"WHERE device = ? AND metric IN ({marks}) AND ts_us >= ? AND ts_us < ? "
+        f"AND value IS NOT NULL{iface_clause} ORDER BY metric, ifindex, ts_us"
+    )
+    params = [device, *metrics, max(since_us, through_us), until_us, *iface_params]
+    for metric, ifindex, ifname, kind, ts_us, value in conn.execute(sql, params):
+        entry = found.setdefault((str(metric), str(ifindex)), _History(ifname, str(kind)))
+        entry.rows.append((int(ts_us), int(value)))
+    return {key: found[key] for key in sorted(found, key=lambda k: (k[0], _ifindex_order(k[1])))}
+
+
 def _bucketize(
-    points: list[tuple[int, float]], *, since_us: int, until_us: int, bucket_us: int
+    points: list[_Point], *, since_us: int, until_us: int, bucket_us: int
 ) -> list[Bucket]:
     """Aggregate ``(ts_us, y)`` points into fixed buckets over ``[since_us, until_us)``."""
 
     n_buckets = max(1, -(-(until_us - since_us) // bucket_us))  # ceil division
-    grouped: dict[int, list[float]] = {}
-    for ts, y in points:
-        idx = (ts - since_us) // bucket_us
+    grouped: dict[int, list[_Point]] = {}
+    for point in points:
+        idx = (point.ts_us - since_us) // bucket_us
         if 0 <= idx < n_buckets:
-            grouped.setdefault(int(idx), []).append(y)
+            grouped.setdefault(int(idx), []).append(point)
     buckets: list[Bucket] = []
     for i in range(n_buckets):
         start_us = since_us + i * bucket_us
         start_iso = datetime.fromtimestamp(start_us / 1_000_000, tz=UTC).isoformat()
-        ys = grouped.get(i)
-        if ys:
+        held = grouped.get(i)
+        if held:
             buckets.append(
                 Bucket(
-                    start_iso=start_iso, avg=sum(ys) / len(ys), min=min(ys), max=max(ys), n=len(ys)
+                    start_iso=start_iso,
+                    avg=_mean(held),
+                    min=min(p.lo for p in held),
+                    max=max(p.hi for p in held),
+                    n=sum(p.n for p in held),
                 )
             )
         else:
@@ -494,52 +665,31 @@ def query_series(
     An empty result (no matching readings) yields ``[]`` — the caller renders a clean empty message.
     """
 
-    params: list[object] = [device, metric, since_us, until_us]
-    where = "device = ? AND metric = ? AND ts_us >= ? AND ts_us < ? AND value IS NOT NULL"
-    if ifname is not None:
-        where += " AND ifname = ?"
-        params.append(ifname)
-    # ifindex is TEXT ('' for device-scalars): CAST orders interfaces numerically ('2' before
-    # '10') with the scalar series still first ('' casts to 0).
-    sql = (
-        f"SELECT ifindex, ifname, kind, ts_us, value FROM samples WHERE {where} "
-        "ORDER BY CAST(ifindex AS INTEGER), ts_us"
-    )
-    by_iface: dict[str, dict[str, object]] = {}
-    for ifindex, iface_name, kind, ts_us, value in conn.execute(sql, params):
-        entry = by_iface.setdefault(
-            str(ifindex), {"ifname": iface_name, "kind": str(kind), "rows": []}
-        )
-        rows_list = entry["rows"]
-        assert isinstance(rows_list, list)
-        rows_list.append((int(ts_us), int(value)))
-
+    history = _load_history(
+        conn, device=device, metrics=[metric], since_us=since_us, until_us=until_us,
+        iface_clause=" AND ifname = ?" if ifname is not None else "",
+        iface_params=[ifname] if ifname is not None else [],
+    )  # fmt: skip
     window_us = max(1, until_us - since_us)
     out: list[Series] = []
-    for _ifindex, entry in by_iface.items():
-        rows = entry["rows"]
-        assert isinstance(rows, list)
-        is_rate = str(entry["kind"]) in _COUNTER_KINDS
-        floor_s = _floor_seconds(rows)
-        bucket_us = max(int(floor_s * 1_000_000), window_us // max(1, buckets))
-        bucket_us = max(1, bucket_us)
-        points = _points_for_series(rows, is_rate=is_rate)
-        divisor = _divisor_for(metric)
-        if divisor != 1.0:
-            points = [(ts, y / divisor) for ts, y in points]
-        iface_label = entry["ifname"]
+    for entry in history.values():
+        floor_s = _floor_seconds(entry.rows)
+        if entry.rolled:
+            floor_s = max(floor_s, 3600.0)  # never finer than the rollups
+        bucket_us = max(1, int(floor_s * 1_000_000), window_us // max(1, buckets))
         out.append(
             Series(
                 device=device,
                 metric=metric,
-                ifname=str(iface_label) if iface_label is not None else None,
-                unit=_unit_for(metric, is_rate=is_rate),
-                is_rate=is_rate,
+                ifname=str(entry.ifname) if entry.ifname is not None else None,
+                unit=_unit_for(metric, is_rate=entry.is_rate),
+                is_rate=entry.is_rate,
                 buckets=_bucketize(
-                    points, since_us=since_us, until_us=until_us, bucket_us=bucket_us
+                    entry.points(_divisor_for(metric)),
+                    since_us=since_us, until_us=until_us, bucket_us=bucket_us,
                 ),
             )
-        )
+        )  # fmt: skip
     # Device-scalar series (ifindex '') sorts first; interface series follow by ifindex order.
     return out
 
@@ -596,51 +746,29 @@ def query_summaries(
 
     if not metrics:
         return []
-    params: list[object] = [device, *metrics, since_us, until_us]
-    placeholders = ", ".join("?" for _ in metrics)
-    where = (
-        f"device = ? AND metric IN ({placeholders}) AND ts_us >= ? AND ts_us < ? "
-        "AND value IS NOT NULL"
-    )
-    if ifname_contains is not None:
-        where += " AND LOWER(ifname) LIKE ? ESCAPE '\\'"
-        params.append(_contains_pattern(ifname_contains))
-    sql = (
-        f"SELECT metric, ifindex, ifname, kind, ts_us, value FROM samples WHERE {where} "
-        "ORDER BY metric, CAST(ifindex AS INTEGER), ts_us"
-    )
-    grouped: dict[tuple[str, str], dict[str, object]] = {}
-    for metric, ifindex, iface_name, kind, ts_us, value in conn.execute(sql, params):
-        entry = grouped.setdefault(
-            (str(metric), str(ifindex)), {"ifname": iface_name, "kind": str(kind), "rows": []}
-        )
-        rows_list = entry["rows"]
-        assert isinstance(rows_list, list)
-        rows_list.append((int(ts_us), int(value)))
-
+    named = ifname_contains is not None
+    history = _load_history(
+        conn, device=device, metrics=metrics, since_us=since_us, until_us=until_us,
+        iface_clause=" AND LOWER(ifname) LIKE ? ESCAPE '\\'" if named else "",
+        iface_params=[_contains_pattern(ifname_contains)] if ifname_contains is not None else [],
+    )  # fmt: skip
     out: list[SeriesSummary] = []
-    for (metric_name, _ifindex), entry in grouped.items():
-        rows = entry["rows"]
-        assert isinstance(rows, list)
-        is_rate = str(entry["kind"]) in _COUNTER_KINDS
-        divisor = _divisor_for(metric_name)
-        points = [y for _ts, y in _points_for_series(rows, is_rate=is_rate)]
-        if divisor != 1.0:
-            points = [y / divisor for y in points]
-        iface_label = entry["ifname"]
+    for (metric_name, _ifindex), entry in history.items():
+        points = entry.points(_divisor_for(metric_name))
+        first_us = entry.rolled[0].ts_us if entry.rolled else None
         out.append(
             SeriesSummary(
                 device=device,
                 metric=metric_name,
-                ifname=str(iface_label) if iface_label is not None else None,
-                unit=_unit_for(metric_name, is_rate=is_rate),
-                is_rate=is_rate,
-                avg=(sum(points) / len(points)) if points else None,
-                peak=max(points) if points else None,
-                low=min(points) if points else None,
-                samples=len(points),
-                first_us=rows[0][0] if rows else None,
-                last_us=rows[-1][0] if rows else None,
+                ifname=str(entry.ifname) if entry.ifname is not None else None,
+                unit=_unit_for(metric_name, is_rate=entry.is_rate),
+                is_rate=entry.is_rate,
+                avg=_mean(points) if points else None,
+                peak=max(p.hi for p in points) if points else None,
+                low=min(p.lo for p in points) if points else None,
+                samples=sum(p.n for p in points),
+                first_us=first_us if first_us is not None or not entry.rows else entry.rows[0][0],
+                last_us=entry.rows[-1][0] if entry.rows else entry.last_rolled_us,
             )
         )
     out.sort(key=_summary_sort_key)
@@ -728,7 +856,18 @@ def oldest_us(conn: sqlite3.Connection) -> int | None:
         row = conn.execute("SELECT MIN(ts_us) FROM samples").fetchone()
     except sqlite3.OperationalError:
         return None
-    return int(row[0]) if row is not None and row[0] is not None else None
+    raw = int(row[0]) if row is not None and row[0] is not None else None
+    return min((us for us in (raw, _first_rolled_us(conn)) if us is not None), default=None)
+
+
+def _first_rolled_us(conn: sqlite3.Connection) -> int | None:
+    """The oldest reading that now lives on only as a rollup (feature 143)."""
+
+    try:
+        row = conn.execute("SELECT MIN(first_us) FROM compacted").fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return int(row[0]) if row[0] is not None else None
 
 
 # --- latest readings per series (feature 096: device health) -----------------------------------
@@ -905,3 +1044,169 @@ def counter_increases(
         )
     out.sort(key=lambda c: (c.device, c.ifname, c.metric))
     return out
+
+
+# --- compaction (feature 143): driven by core/storekeep.py --------------------------------------
+
+_DAY_US = 86_400 * 1_000_000
+_HOUR_US = 3_600 * 1_000_000
+
+
+def _metrics_of(conn: sqlite3.Connection, device: str) -> list[str]:
+    """``device``'s metric names, by index seeks (the :data:`_DISTINCT_DEVICES` walk)."""
+
+    return [
+        str(row[0])
+        for row in conn.execute(
+            """
+            WITH RECURSIVE walk(name) AS (
+                SELECT MIN(metric) FROM samples WHERE device = :device
+                UNION ALL
+                SELECT (SELECT MIN(metric) FROM samples
+                        WHERE device = :device AND metric > walk.name)
+                FROM walk WHERE walk.name IS NOT NULL
+            )
+            SELECT name FROM walk WHERE name IS NOT NULL
+            """,
+            {"device": device},
+        )
+    ]
+
+
+def compactable_days(conn: sqlite3.Connection, device: str, *, raw_days: int) -> list[int]:
+    """Starts of the whole UTC days of ``device`` older than its full-detail window, oldest first.
+
+    The window counts back from the device's OWN newest reading: one that went dark keeps its last
+    ``raw_days`` in full detail, so the reachability watch can still judge it.
+    """
+
+    metrics = _metrics_of(conn, device)
+    through_us = _through_us(conn, device)
+    newest = 0
+    for metric in metrics:
+        row = conn.execute(
+            "SELECT MAX(ts_us) FROM samples WHERE device = ? AND metric = ?", (device, metric)
+        ).fetchone()
+        newest = max(newest, int(row[0]))
+    limit_us = (newest - raw_days * _DAY_US) // _DAY_US * _DAY_US
+    days: list[int] = []
+    from_us = through_us
+    while True:
+        found = [
+            int(row[0])
+            for metric in metrics
+            if (
+                row := conn.execute(
+                    "SELECT MIN(ts_us) FROM samples WHERE device = ? AND metric = ? "
+                    "AND ts_us >= ? AND ts_us < ?",
+                    (device, metric, from_us, limit_us),
+                ).fetchone()
+            )[0]
+            is not None
+        ]
+        if not found:
+            return days
+        days.append(min(found) // _DAY_US * _DAY_US)
+        from_us = days[-1] + _DAY_US
+
+
+def count_range(conn: sqlite3.Connection, device: str, start_us: int, end_us: int) -> int:
+    return sum(
+        int(
+            conn.execute(
+                "SELECT COUNT(*) FROM samples "
+                "WHERE device = ? AND metric = ? AND ts_us >= ? AND ts_us < ?",
+                (device, metric, start_us, end_us),
+            ).fetchone()[0]
+        )
+        for metric in _metrics_of(conn, device)
+    )
+
+
+def export_range(
+    conn: sqlite3.Connection, device: str, start_us: int, end_us: int
+) -> Iterator[dict[str, object]]:
+    """Every column of ``device``'s readings in the range, metric by metric."""
+
+    for metric in _metrics_of(conn, device):
+        cursor = conn.execute(
+            "SELECT * FROM samples WHERE device = ? AND metric = ? AND ts_us >= ? AND ts_us < ? "
+            "ORDER BY ts_us, id",
+            (device, metric, start_us, end_us),
+        )
+        names = [column[0] for column in cursor.description]
+        for row in cursor:
+            yield dict(zip(names, tuple(row), strict=True))
+
+
+def roll_up(conn: sqlite3.Connection, device: str, start_us: int, end_us: int) -> int:
+    """Summarize one archived day and move the device's boundary past it, in one transaction.
+
+    Everything is computed before the first write, so the write lock is held only for the inserts.
+    Returns the number of rollup rows.
+    """
+
+    rolled: list[tuple[object, ...]] = []
+    first_us: int | None = None
+    for metric in _metrics_of(conn, device):
+        series: dict[str, _History] = {}
+        for ifindex, ifname, kind, ts_us, value in conn.execute(
+            "SELECT ifindex, ifname, kind, ts_us, value FROM samples "
+            "WHERE device = ? AND metric = ? AND ts_us >= ? AND ts_us < ? ORDER BY ts_us",
+            (device, metric, start_us, end_us),
+        ):
+            entry = series.setdefault(str(ifindex), _History(ifname, str(kind)))
+            entry.rows.append((int(ts_us), int(value)))
+        for ifindex, entry in series.items():
+            first_us = min(first_us or entry.rows[0][0], entry.rows[0][0])
+            seed = conn.execute(
+                "SELECT last_ts_us, last_value FROM rollups WHERE device = ? AND metric = ? "
+                "AND ifindex = ? ORDER BY hour_us DESC LIMIT 1",
+                (device, metric, ifindex),
+            ).fetchone()
+            entry.seed = (int(seed[0]), int(seed[1])) if seed is not None else None
+            last = {ts // _HOUR_US * _HOUR_US: (ts, value) for ts, value in entry.rows}
+            by_hour: dict[int, list[_Point]] = {hour: [] for hour in last}
+            for point in entry.points(1.0):
+                by_hour[point.ts_us // _HOUR_US * _HOUR_US].append(point)
+            for hour_us, points in by_hour.items():
+                rolled.append(
+                    (
+                        device, metric, ifindex, hour_us, entry.ifname, entry.kind, len(points),
+                        _mean(points) if points else None,
+                        min((p.lo for p in points), default=None),
+                        max((p.hi for p in points), default=None),
+                        *last[hour_us],
+                    )
+                )  # fmt: skip
+    if first_us is None:
+        return 0
+    with conn:
+        conn.executemany(
+            "INSERT OR REPLACE INTO rollups (device, metric, ifindex, hour_us, ifname, kind, n, "
+            "avg, lo, hi, last_ts_us, last_value) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rolled,
+        )
+        conn.execute(
+            "INSERT INTO compacted (device, first_us, through_us) VALUES (?, ?, ?) "
+            "ON CONFLICT(device) DO UPDATE SET through_us = excluded.through_us",
+            (device, first_us, end_us),
+        )
+    return len(rolled)
+
+
+def delete_compacted(conn: sqlite3.Connection, device: str, *, limit: int) -> int:
+    """Delete up to ``limit`` readings already archived and rolled up; commits. 0 when done."""
+
+    through_us = _through_us(conn, device)
+    if through_us:
+        for metric in _metrics_of(conn, device):
+            cursor = conn.execute(
+                "DELETE FROM samples WHERE id IN (SELECT id FROM samples "
+                "WHERE device = ? AND metric = ? AND ts_us < ? LIMIT ?)",
+                (device, metric, through_us, limit),
+            )
+            conn.commit()
+            if cursor.rowcount > 0:
+                return cursor.rowcount
+    return 0

@@ -447,3 +447,21 @@ def test_cycle_audits_pager_retirement(tmp_path: Path) -> None:
     assert len(sent) == pages_before  # no recovery page
     retired = [t for k, s, t, _ in recorder.events if s.startswith("dash pager: incident retired")]
     assert retired
+
+
+def test_142_a_raising_driver_never_costs_the_board(tmp_path: Path) -> None:
+    class _Broken:
+        def read_path(self, *_a: object, **_k: object) -> None:
+            raise RuntimeError("unexpected")
+
+        def ping(self, *_a: object, **_k: object) -> None:
+            raise RuntimeError("unexpected")
+
+    config = _config(tmp_path)
+    board = dash.run_cycle(
+        config, now_us=NOW_US, probe=lambda host: (True, 2100), driver=_Broken()
+    )
+    assert (tmp_path / "dash" / "board.json").exists()
+    fleet, ping = board.tile("fleet"), board.tile("ping")
+    assert fleet is not None and fleet.state in ("green", "yellow")
+    assert ping is not None and ping.state == "stale"

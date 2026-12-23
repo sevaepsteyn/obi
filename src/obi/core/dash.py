@@ -27,12 +27,15 @@ from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from obi.core.audit import record_event
 from obi.core.config import Config, DashInternetLink, DashSettings, duration_to_seconds
 from obi.core.icmpstore import DeviceState
 from obi.core.maintenance import Maintenance, MaintenanceSummary
+
+if TYPE_CHECKING:
+    from obi.core.service import SlackLiveness
 
 #: The injectable ICMP prober (the 072 contract): address → (reachable, avg_rtt_us | None).
 ProbeFn = Callable[[str], tuple[bool, int | None]]
@@ -1297,6 +1300,102 @@ def _eval_pipeline(feeds: list[PipelineFeed], *, now_us: int) -> Tile:
     )
 
 
+#: 141: how long the Slack listener may be down before its pipeline item goes red (and pages).
+#: It must stay ABOVE the listener's own self-recovery (feature 139): RECONNECT_GRACE 120 s +
+#: DRAIN_TIMEOUT ≤ 60 s + launchd's restart throttle ≈ 4 min worst case — so an outage the
+#: listener fixes by itself never pages, and one it cannot fix pages within one more cycle.
+SLACK_DOWN_PAGE_AFTER_S = 300.0
+
+SLACK_LISTENER_ITEM = "slack-listener"
+
+
+def judge_slack_listener(liveness: SlackLiveness, *, loaded: bool) -> PipelineFeed:
+    """The ``slack-listener`` pipeline item from the 139 beacon verdict (pure; contract S1–S7).
+
+    ``loaded`` matters only for a stale beacon: a fresh one proves the process is running,
+    and an unloaded job means the operator stopped it (``obi slack stop``) — never a page.
+    """
+
+    threshold = SLACK_DOWN_PAGE_AFTER_S
+
+    def feed(state: str, detail: str) -> PipelineFeed:
+        return PipelineFeed(
+            name=SLACK_LISTENER_ITEM,
+            age_s=None,
+            stale_after_s=threshold,
+            state=state,
+            detail=detail,
+        )
+
+    if liveness.state == "connected":
+        return feed("green", "connected")  # S1
+    if liveness.state == "unknown" or liveness.age_s is None:
+        return feed("yellow", "never reported — is the listener installed?")  # S7
+    if liveness.state == "disconnected" and liveness.down_s is not None:
+        # fresh beacon, not connected: the process is running and reconnecting (S2/S3)
+        down = liveness.down_s
+        if down >= threshold:
+            return feed("red", f"not connected for {_fmt_duration(down)} — check: obi slack status")
+        return feed("yellow", f"reconnecting for {_fmt_duration(down)}")
+    # stale beacon: wedged, crashed, exited, or crash-looping before it can write (S4–S6).
+    # Failed starts never rewrite the beacon, so its age keeps growing through a restart loop.
+    if not loaded:
+        return feed("yellow", "stopped — start: obi slack start")  # S6
+    age = liveness.age_s
+    if age >= threshold:
+        return feed(
+            "red", f"down — no heartbeat for {_fmt_duration(age)} — check: obi slack status"
+        )
+    return feed("yellow", f"no heartbeat for {_fmt_duration(age)}")
+
+
+def _slack_listener_loaded() -> bool:
+    from obi.core import service
+
+    return service.service_state(service.slack_spec()).loaded
+
+
+def _slack_listener_feed(
+    *,
+    now_s: float,
+    heartbeat_path: Path | None = None,
+    loaded_check: Callable[[], bool] | None = None,
+) -> PipelineFeed:
+    """Read the listener's beacon and judge it. Never raises (C3): the dash cycle comes first."""
+
+    from obi.core import service
+
+    try:
+        path = heartbeat_path if heartbeat_path is not None else service.slack_spec().heartbeat_path
+        liveness = service.interpret_heartbeat(service.read_heartbeat(path), now=now_s)
+    except Exception:  # noqa: BLE001 — an unreadable beacon is "never reported", not a crash
+        liveness = service.SlackLiveness(state="unknown", age_s=None)
+    loaded = True
+    stale = liveness.state == "wedged" or (
+        liveness.state == "disconnected" and liveness.down_s is None
+    )
+    if stale:  # C2: launchctl only off the healthy path
+        try:
+            loaded = (loaded_check or _slack_listener_loaded)()
+        except Exception:  # noqa: BLE001 — unknown ⇒ judge from the beacon alone
+            loaded = True
+    return judge_slack_listener(liveness, loaded=loaded)
+
+
+def judge_incident_service(liveness: SlackLiveness) -> PipelineFeed:
+    """The ``incidents`` item (feature 145). Never red while the service only records."""
+
+    ok = liveness.state == "connected"
+    age = f"no heartbeat for {_fmt_duration(liveness.age_s)}" if liveness.age_s else "never started"
+    return PipelineFeed(
+        name="incidents",
+        age_s=None,
+        stale_after_s=60,
+        state="green" if ok else "yellow",
+        detail="recording, sends nothing" if ok else f"{age} — start: obi incidents start",
+    )
+
+
 def collect_pipeline_feeds(
     config: Config,
     settings: DashSettings,
@@ -1357,6 +1456,15 @@ def collect_pipeline_feeds(
                 + (" — check: obi configs status" if stale_count else ""),
             )
         )
+
+    # 141: the Slack listener — the one daemon nothing else watches (32 silent days, 2026-11).
+    if config.slack is not None:
+        feeds.append(_slack_listener_feed(now_s=now_us / 1_000_000))
+
+    if config.incidents is not None:
+        beacon = service.read_heartbeat(service.incidents_spec().heartbeat_path)
+        liveness = service.interpret_heartbeat(beacon, now=now_us / 1_000_000)
+        feeds.append(judge_incident_service(liveness))
 
     # The pager's own delivery health (US3 writes it into the pager state file).
     pager_state = load_json(settings.state_dir / PAGER_STATE_FILE)
@@ -2494,11 +2602,24 @@ def run_cycle(
         driver = MikrotikDriver(config.routeros)
 
     notes: list[str] = []
+    _note_history_lag(settings.state_dir, notes)
     fleet, uisp_flagged, uisp_cached = _collect_fleet(config, notes, now_us=now_us, probe=probe)
     # 135: ONE effective maintenance set for every path below (config ∪ UISP flags).
     maintenance = Maintenance.build(config.maintenance, uisp_flagged, uisp_cached=uisp_cached)
-    netwatch = _collect_netwatch(config, notes, driver=driver)
-    ping = _collect_ping(config, settings, notes, driver=driver)
+    # 142: the driver's reads are total, but a cycle must not depend on that — an unexpected
+    # failure in either router collector costs its own tile, never the board or the pager.
+    netwatch: list[RouterNetwatch] | None
+    try:
+        netwatch = _collect_netwatch(config, notes, driver=driver)
+    except Exception as exc:  # noqa: BLE001
+        notes.append(f"netwatch unavailable: {exc!r}")
+        netwatch = None
+    ping: list[RefProbe] | None
+    try:
+        ping = _collect_ping(config, settings, notes, driver=driver)
+    except Exception as exc:  # noqa: BLE001
+        notes.append(f"reference pings unavailable: {exc!r}")
+        ping = None
     internet = _collect_uplinks(config, settings, notes)
     pipeline: list[PipelineFeed] | None
     try:
@@ -2574,7 +2695,40 @@ def run_cycle(
                 target=key,
                 payload={"key": key, "reason": "entered maintenance"},
             )
+    _record_history(settings.state_dir, result.board)
     return result.board
+
+
+def _record_history(state_dir: Path, board: Board) -> None:
+    """144: append this board's state changes. Last in the cycle, and never able to fail it."""
+
+    from obi.core import statushistory
+
+    try:
+        conn = statushistory.connect(state_dir / statushistory.HISTORY_FILE)
+        try:
+            statushistory.record_board(conn, board)
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001 - the board and pager are already done
+        logging.getLogger("obi").warning("status history not recorded: %s", exc)
+
+
+def _note_history_lag(state_dir: Path, notes: list[str]) -> None:
+    """Say on the board when earlier cycles could not be recorded (the board outran history)."""
+
+    from obi.core import statushistory
+
+    try:
+        previous = load_board(state_dir)
+        if previous is None:
+            return
+        recorded = statushistory.last_recorded_us(state_dir / statushistory.HISTORY_FILE)
+        if recorded is not None and previous.generated_at_us - recorded > statushistory.GAP_US:
+            behind = _fmt_duration((previous.generated_at_us - recorded) / 1e6)
+            notes.append(f"status history is not being recorded (last write {behind} behind)")
+    except Exception as exc:  # noqa: BLE001
+        notes.append(f"status history is unreadable: {exc}")
 
 
 def _uisp_site_names(config: Config) -> list[str]:

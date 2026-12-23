@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -406,3 +407,59 @@ def store_status(db_path: Path) -> dict[str, Any]:
         "newest": span[1],
         "events_last_24h": last_day,
     }
+
+# --- archiving (feature 143): day-range access for core/storekeep.py ----------------------------
+
+
+def max_id(conn: sqlite3.Connection) -> int:
+    """The newest row's id; 0 for an empty store."""
+
+    return int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0])
+
+
+def next_ts(
+    conn: sqlite3.Connection, from_us: int | None, before_us: int, below_id: int
+) -> int | None:
+    """The oldest archivable timestamp at/after ``from_us`` (``None``: from the beginning)."""
+
+    row = conn.execute(
+        "SELECT ts_us FROM events WHERE ts_us >= ? AND ts_us < ? AND id < ? ORDER BY ts_us LIMIT 1",
+        (from_us if from_us is not None else -(2**63), before_us, below_id),
+    ).fetchone()
+    return int(row[0]) if row is not None else None
+
+
+def count_range(conn: sqlite3.Connection, start_us: int, end_us: int, below_id: int) -> int:
+    row = conn.execute(
+        "SELECT COUNT(*) FROM events WHERE ts_us >= ? AND ts_us < ? AND id < ?",
+        (start_us, end_us, below_id),
+    ).fetchone()
+    return int(row[0])
+
+
+def export_range(
+    conn: sqlite3.Connection, start_us: int, end_us: int, below_id: int
+) -> Iterator[dict[str, Any]]:
+    """Every column of every row in the range, oldest first."""
+
+    cursor = conn.execute(
+        "SELECT * FROM events WHERE ts_us >= ? AND ts_us < ? AND id < ? ORDER BY ts_us, id",
+        (start_us, end_us, below_id),
+    )
+    names = [column[0] for column in cursor.description]
+    for row in cursor:
+        yield dict(zip(names, tuple(row), strict=True))
+
+
+def delete_range(
+    conn: sqlite3.Connection, start_us: int, end_us: int, below_id: int, *, limit: int
+) -> int:
+    """Delete up to ``limit`` archived events and commit; the search index follows by trigger."""
+
+    cursor = conn.execute(
+        "DELETE FROM events WHERE id IN (SELECT id FROM events "
+        "WHERE ts_us >= ? AND ts_us < ? AND id < ? LIMIT ?)",
+        (start_us, end_us, below_id, limit),
+    )
+    conn.commit()
+    return max(0, cursor.rowcount)

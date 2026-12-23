@@ -11,6 +11,7 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from obi.core import auditstore
 from obi.core.audit import AuditTrail
@@ -175,13 +176,15 @@ def test_error_outcome_is_visible_on_the_line(tmp_path: Path) -> None:
 
 def test_timestamps_render_in_log_tz_when_configured(tmp_path: Path) -> None:
     ctx = _ctx(tmp_path, logs=logs_settings(log_tz="America/Los_Angeles"))
-    # 15:00 UTC = 08:00 PDT on this date.
-    _seed(ctx, ts=datetime(2026, 8, 20, 15, 0, tzinfo=UTC), summary="tz probe", )
+    # Relative to today (the tool caps its window), so the expected hour follows DST.
+    ts = (datetime.now(UTC) - timedelta(days=30)).replace(hour=15, minute=0)
+    _seed(ctx, ts=ts, summary="tz probe")
 
     out = _query(ctx, {"hours": 2160})
 
     (line,) = [ln for ln in out.splitlines() if "tz probe" in ln]
-    assert "08:00" in line
+    local = ts.astimezone(ZoneInfo("America/Los_Angeles")).strftime("%H:%M")
+    assert local in ("07:00", "08:00") and local in line
 
 
 def test_store_is_opened_readonly(tmp_path: Path, monkeypatch: Any) -> None:

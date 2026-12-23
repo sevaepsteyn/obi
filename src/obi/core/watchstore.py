@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import asdict
 from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
 
 from obi.core.watch import (
     SelfCheckState,
+    UnjudgedRange,
     WatchCursor,
     WatchFinding,
     WatchRun,
@@ -82,6 +84,21 @@ class WatchStore:
         raw = self._read_state().get("selfcheck")
         return selfcheck_from_dict(raw) if isinstance(raw, dict) else SelfCheckState()
 
+    def load_unjudged(self) -> UnjudgedRange | None:
+        """The log range still owed a judgement (feature 142); ``None`` when there is none."""
+
+        raw = self._read_state().get("unjudged")
+        if not isinstance(raw, dict):
+            return None
+        try:
+            return UnjudgedRange(
+                after_id=int(raw["after_id"]),
+                upto_id=int(raw["upto_id"]),
+                attempts=int(raw.get("attempts", 0)),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+
     def save_state(
         self,
         cursor: WatchCursor | None,
@@ -89,9 +106,10 @@ class WatchStore:
         *,
         open_findings: dict[str, datetime] | None = None,
         selfcheck: SelfCheckState | None = None,
+        unjudged: UnjudgedRange | None = None,
     ) -> None:
         self.base.mkdir(parents=True, exist_ok=True)
-        payload = {
+        payload: dict[str, Any] = {
             "cursor": cursor_to_dict(cursor) if cursor is not None else None,
             "last_run": run_to_dict(run),
             "open_findings": {
@@ -100,6 +118,8 @@ class WatchStore:
         }
         if selfcheck is not None:
             payload["selfcheck"] = selfcheck_to_dict(selfcheck)
+        if unjudged is not None:
+            payload["unjudged"] = asdict(unjudged)
         tmp = self.state_path.with_name(f"{self.state_path.name}.tmp")
         tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
         os.replace(tmp, self.state_path)  # atomic on POSIX

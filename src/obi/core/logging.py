@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -45,3 +46,40 @@ def setup_logging(level: int = logging.INFO) -> logging.Logger:
         handler.setFormatter(JsonFormatter())
         logger.addHandler(handler)
     return logger
+
+
+# Credentials that could ride along in a client library's error text: the Socket Mode endpoint
+# (its query string is a one-time connection ticket) and Slack token shapes.
+_SECRET_SHAPES = re.compile(
+    r"wss?://[^\s'\"<>)\\]+|xox[abeprs]-[A-Za-z0-9-]+|xapp-[A-Za-z0-9-]+", re.IGNORECASE
+)
+
+
+class _ScrubbedJsonFormatter(JsonFormatter):
+    """:class:`JsonFormatter` whose output has credential-shaped substrings replaced.
+
+    Applied to the finished line so the message, the extras and any traceback are all covered.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        return _SECRET_SHAPES.sub("[redacted]", super().format(record))
+
+
+def route_library_logs(name: str, level: int = logging.WARNING) -> logging.Logger:
+    """Send a third-party library's log records at ``level``+ to stderr in obi's JSON format.
+
+    feature 139: obi's own logger does not propagate and nothing configures the root logger, so
+    a library's records were at best printed unstructured and at worst invisible — the Slack
+    client's failed reconnects left no trace in slack.log. The record keeps the library's logger
+    name (``slack_sdk.socket_mode…``), which is how to tell its lines from obi's. Each line is
+    scrubbed of connection URLs and token shapes. Idempotent.
+    """
+
+    library = logging.getLogger(name)
+    library.setLevel(level)
+    library.propagate = False
+    if not any(isinstance(h.formatter, JsonFormatter) for h in library.handlers):
+        handler = logging.StreamHandler()
+        handler.setFormatter(_ScrubbedJsonFormatter())
+        library.addHandler(handler)
+    return library

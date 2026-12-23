@@ -47,6 +47,8 @@ obi audit stats --since 7d           # volumes by kind/source, token usage, top 
 obi audit list --json | jq .         # every view has --json
 ```
 
+![obi audit stats and list: a day of activity, then the watcher's tool calls](../images/cli-audit.png)
+
 ## Web board
 
 The **`AUD`** board in the [web terminal](./web.md) shows the same trail interactively: a live filterable event list, click-through detail (LLM calls render as the conversation), session-trace navigation, and analytics (token usage over time, volumes, top tools/targets).

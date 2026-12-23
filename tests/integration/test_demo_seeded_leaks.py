@@ -41,6 +41,20 @@ def in_logs(token: str) -> Plant:
     return plant
 
 
+def in_rollups(token: str) -> Plant:
+    """143: a WITHOUT ROWID table is scanned like any other."""
+
+    def plant(staging: Path) -> None:
+        conn = sqlite3.connect(staging / "state" / "obi" / "metrics.db")
+        conn.execute(
+            "INSERT INTO rollups VALUES ('gw', 'm', '', 0, ?, 'gauge', 1, 1, 1, 1, 0, 1)", (token,)
+        )
+        conn.commit()
+        conn.close()
+
+    return plant
+
+
 def in_json(token: str) -> Plant:
     def plant(staging: Path) -> None:
         path = staging / "state" / "obi" / "dash" / "board.json"
@@ -66,6 +80,7 @@ def in_old_commit(token: str) -> Plant:
 
 CASES = [
     ("ip", "logs.db", in_logs("10.99.0.1")),
+    ("ip", "metrics.db", in_rollups("10.99.0.1")),
     ("ip", "board.json", in_json("8.8.4.1")),
     ("place", "logs.db", in_logs("northfield-gw")),
     ("place", "board.json", in_json("eastmoor-internet-gw")),

@@ -42,6 +42,10 @@ def test_specs_have_stable_labels_verbs_and_paths() -> None:
     assert svc.spec_for("radio") == radio
     assert radio in svc.all_specs()
 
+    incidents = svc.incidents_spec()
+    assert (incidents.label, incidents.verb) == ("com.obi.incidents", ("incidents", "run"))
+    assert svc.spec_for("incidents") == incidents and incidents in svc.all_specs()
+
 
 def test_radio_plist_is_standard_process_type(tmp_path: Path) -> None:
     # feature 088: continuous capture + on-device STT must never run darwin-bg (the 088-on-main

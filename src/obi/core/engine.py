@@ -788,8 +788,9 @@ def metrics_ingest(
     conn = metricstore.connect(history.db_path)
     try:
         report.readings_stored = metricstore.insert_samples(conn, rows)
-        cutoff_us = int((when.timestamp() - history.retain_days * 86400) * 1_000_000)
-        report.readings_pruned = metricstore.prune(conn, older_than_us=cutoff_us)
+        if history.prune:
+            cutoff_us = int((when.timestamp() - history.retain_days * 86400) * 1_000_000)
+            report.readings_pruned = metricstore.prune(conn, older_than_us=cutoff_us)
         conn.commit()
     finally:
         conn.close()
@@ -925,8 +926,9 @@ def health_probe(
     conn = metricstore.connect(db_path)
     try:
         report.readings_stored = metricstore.insert_samples(conn, rows)
-        cutoff_us = int((when.timestamp() - retain_days * 86400) * 1_000_000)
-        report.readings_pruned = metricstore.prune(conn, older_than_us=cutoff_us)
+        if history is None or history.prune:
+            cutoff_us = int((when.timestamp() - retain_days * 86400) * 1_000_000)
+            report.readings_pruned = metricstore.prune(conn, older_than_us=cutoff_us)
         conn.commit()
     finally:
         conn.close()

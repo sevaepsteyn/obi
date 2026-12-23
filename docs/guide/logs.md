@@ -29,6 +29,8 @@ uv run obi logs query --source syslog --since 1h         # device syslog only
 uv run obi logs query --host core-gw --json | jq .
 ```
 
+![obi logs query: every "link down" in the last two days](../images/cli-logs.png)
+
 ### Query filters
 
 All filters are optional. Results are newest-first and bounded.

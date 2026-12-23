@@ -159,7 +159,7 @@ class AuditRecorder:
 
         if self._conn is None:
             self._conn = auditstore.connect(self.settings.db_path, check_same_thread=False)
-        if not self._pruned:
+        if not self._pruned and self.settings.prune:
             self._pruned = True
             cutoff = datetime.now(UTC) - timedelta(days=self.settings.retention_days)
             deleted = auditstore.prune(self._conn, older_than=cutoff)
@@ -423,6 +423,8 @@ def _all_known_secrets(config: Config) -> tuple[str, ...]:
     """
 
     secrets: list[str] = []
+    if config.web.password is not None:
+        secrets.append(config.web.password.reveal())
     if config.routeros is not None:
         secrets.append(config.routeros.password.reveal())
     if config.uisp is not None:

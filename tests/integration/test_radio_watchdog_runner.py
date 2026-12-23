@@ -8,12 +8,14 @@ clock the supervisor is handed (tests zero the spacing floor).
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from dataclasses import field as dc_field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pytest
 
 from obi.core import auditstore, radiostore
 from obi.core.audit import AuditRecorder
@@ -328,3 +330,33 @@ def test_fade_recovery_after_reopen_is_reported_once(tmp_path: Path) -> None:
     assert len(recovered_logs) == 1, h.logs
     events = h.watchdog_audit_events()
     assert any("recovered" in e["summary"] for e in events)
+
+
+def test_142_stuck_guard_runs_with_the_detectors_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = threading.Event()
+    monkeypatch.setattr(RadioRunner, "_stuck_guard_loop", lambda self: started.set())
+    h = _harness(tmp_path, [], _settings(tmp_path, watchdog=False))
+    h.runner.run()
+    assert started.wait(2.0)
+
+
+def test_142_unchanged_outage_reason_is_logged_hourly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _harness(tmp_path, [], _settings(tmp_path))
+    now = [10_000.0]
+    monkeypatch.setattr("time.monotonic", lambda: now[0])
+
+    def outage(text: str, retries: int) -> int:
+        before = h.logs.count(text)
+        for _ in range(retries):
+            now[0] += 5.0
+            h.runner._note_outage(text)
+        return h.logs.count(text) - before
+
+    assert outage("no device", 100) == 1
+    assert outage("different fault", 3) == 1  # a new reason is news
+    now[0] += 3600.0
+    assert outage("different fault", 3) == 1  # the hourly reminder

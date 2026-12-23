@@ -19,6 +19,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from pathlib import Path
+from typing import Any
 
 from obi.core.models import LogEvent
 from obi.core.storebase import apply_schema
@@ -876,3 +877,112 @@ def newest_event(conn: sqlite3.Connection) -> tuple[int, int] | None:
     if row is None:
         return None
     return int(row["id"]), int(row["ts_us"])
+
+# --- archiving (feature 143): day-range access for core/storekeep.py ----------------------------
+
+
+def incident_rows(
+    conn: sqlite3.Connection, start_us: int, end_us: int
+) -> Iterator[tuple[str, int, str, str, str, str]]:
+    """``(dedup_key, ts_us, host, topics, message, collectors)`` of lines that may be an incident
+    event (feature 145). A coarse cut; ``incidents.events.classify`` decides."""
+
+    yield from conn.execute(
+        "SELECT dedup_key, ts_us, host, topics, message, collectors FROM logs"
+        " WHERE ts_us >= ? AND ts_us < ? AND collectors <> 'unifi'"
+        " AND (topics LIKE 'netwatch%' OR topics LIKE 'uisp%' OR topics LIKE '%ospf%'"
+        " OR topics LIKE 'interface%' OR message LIKE '%rebooted%') ORDER BY ts_us, id",
+        (start_us, end_us),
+    )
+
+
+def incident_rows_after(
+    conn: sqlite3.Connection, after_id: int, limit: int = 20_000
+) -> list[tuple[int, tuple[str, int, str, str, str, str]]]:
+    """The same cut as :func:`incident_rows`, for lines ingested after ``after_id``."""
+
+    rows = conn.execute(
+        "SELECT id, dedup_key, ts_us, host, topics, message, collectors FROM logs"
+        " WHERE id > ? AND collectors <> 'unifi'"
+        " AND (topics LIKE 'netwatch%' OR topics LIKE 'uisp%' OR topics LIKE '%ospf%'"
+        " OR topics LIKE 'interface%' OR message LIKE '%rebooted%') ORDER BY id LIMIT ?",
+        (after_id, limit),
+    )
+    return [(int(row[0]), (row[1], int(row[2]), row[3], row[4], row[5], row[6])) for row in rows]
+
+
+def has_device_line(conn: sqlite3.Connection, after_id: int, since_us: int) -> bool:
+    """Has a collector's own log been synced past ``since_us``? Cloud sources do not count."""
+
+    row = conn.execute(
+        "SELECT 1 FROM logs WHERE id > ? AND ts_us >= ? AND collectors NOT IN ('uisp', 'unifi')"
+        " LIMIT 1",
+        (after_id, since_us),
+    ).fetchone()
+    return row is not None
+
+
+def max_id(conn: sqlite3.Connection) -> int:
+    """The newest row's id; 0 for an empty store."""
+
+    return int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM logs").fetchone()[0])
+
+
+def next_ts(
+    conn: sqlite3.Connection, from_us: int | None, before_us: int, below_id: int
+) -> int | None:
+    """The oldest archivable timestamp at/after ``from_us`` (``None``: from the beginning)."""
+
+    row = conn.execute(
+        "SELECT ts_us FROM logs WHERE ts_us >= ? AND ts_us < ? AND id < ? ORDER BY ts_us LIMIT 1",
+        (from_us if from_us is not None else -(2**63), before_us, below_id),
+    ).fetchone()
+    return int(row[0]) if row is not None else None
+
+
+def count_range(conn: sqlite3.Connection, start_us: int, end_us: int, below_id: int) -> int:
+    row = conn.execute(
+        "SELECT COUNT(*) FROM logs WHERE ts_us >= ? AND ts_us < ? AND id < ?",
+        (start_us, end_us, below_id),
+    ).fetchone()
+    return int(row[0])
+
+
+def export_range(
+    conn: sqlite3.Connection, start_us: int, end_us: int, below_id: int
+) -> Iterator[dict[str, Any]]:
+    """Every column of every row in the range, oldest first."""
+
+    cursor = conn.execute(
+        "SELECT * FROM logs WHERE ts_us >= ? AND ts_us < ? AND id < ? ORDER BY ts_us, id",
+        (start_us, end_us, below_id),
+    )
+    names = [column[0] for column in cursor.description]
+    for row in cursor:
+        yield dict(zip(names, tuple(row), strict=True))
+
+
+def delete_range(
+    conn: sqlite3.Connection, start_us: int, end_us: int, below_id: int, *, limit: int
+) -> int:
+    """Delete up to ``limit`` archived rows and commit.
+
+    ``logs_fts`` is an external-content index with no trigger: each row must be withdrawn with its
+    original text before the row itself goes, or the index keeps answering for a missing row.
+    """
+
+    rows = conn.execute(
+        "SELECT id, message, host, topics FROM logs "
+        "WHERE ts_us >= ? AND ts_us < ? AND id < ? LIMIT ?",
+        (start_us, end_us, below_id, limit),
+    ).fetchall()
+    if not rows:
+        return 0
+    conn.executemany(
+        "INSERT INTO logs_fts (logs_fts, rowid, message, host, topics) "
+        "VALUES ('delete', ?, ?, ?, ?)",
+        [tuple(row) for row in rows],
+    )
+    conn.executemany("DELETE FROM logs WHERE id = ?", [(row[0],) for row in rows])
+    conn.commit()
+    return len(rows)

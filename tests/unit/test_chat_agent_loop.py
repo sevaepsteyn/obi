@@ -139,3 +139,68 @@ def test_tool_limit_still_reports_capture() -> None:
     assert len(result.tool_calls) == MAX_TOOL_ITERATIONS
     assert result.usage.model_calls == MAX_TOOL_ITERATIONS
     assert all(call.result == "DATA" for call in result.tool_calls)
+
+
+def test_142_cut_off_tool_call_leaves_a_valid_history() -> None:
+    """A tool_use with no tool_result would make the API reject every later turn."""
+
+    from obi.core.llm import LLMResponse, ToolUseBlock
+
+    cut = LLMResponse(
+        stop_reason="max_tokens",
+        content=[ToolUseBlock(id="t1", name="logs_query", input={})],
+        usage=Usage(input_tokens=1, output_tokens=1),
+    )
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "q"}]
+    result = run_conversation(
+        client=StubLLMClient([cut]), system="s", tools=[], messages=messages, model="m",
+        max_tokens=1, dispatch={},
+    )  # fmt: skip
+    assert "cut off" in result.answer and result.tool_calls == []
+    assert messages[-1]["content"] == [{"type": "text", "text": result.answer}]
+
+
+def test_144_an_answer_cut_short_says_so() -> None:
+    from obi.core.llm import LLMResponse, TextBlock
+
+    cut = LLMResponse(
+        stop_reason="max_tokens",
+        content=[TextBlock(text="First the link dropped, then")],
+        usage=Usage(input_tokens=1, output_tokens=1),
+    )
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "q"}]
+    result = run_conversation(
+        client=StubLLMClient([cut]), system="s", tools=[], messages=messages, model="m",
+        max_tokens=1, dispatch={},
+    )  # fmt: skip
+    assert result.answer.startswith("First the link") and "cut short" in result.answer
+
+
+def test_144_complete_lookups_run_whatever_the_stop_reason() -> None:
+    from obi.core.llm import LLMResponse, TextBlock, ToolUseBlock
+
+    usage = Usage(input_tokens=1, output_tokens=1)
+    asks = LLMResponse(
+        stop_reason="end_turn",
+        content=[ToolUseBlock(id="t1", name="logs_query", input={})],
+        usage=usage,
+    )
+    done = LLMResponse(
+        stop_reason="end_turn", content=[TextBlock(text="The relay lost power.")], usage=usage
+    )
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "q"}]
+    result = run_conversation(
+        client=StubLLMClient([asks, done]), system="s", tools=[], messages=messages, model="m",
+        max_tokens=9, dispatch={"logs_query": lambda _args: "a line"},
+    )  # fmt: skip
+    assert result.answer == "The relay lost power." and result.tools_used == ["logs_query"]
+
+
+def test_142_tool_limit_closes_the_turn() -> None:
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "q"}]
+    run_conversation(
+        client=StubLLMClient([tool_response("t", {}) for _ in range(MAX_TOOL_ITERATIONS)]),
+        system="s", tools=[], messages=messages, model="m", max_tokens=1,
+        dispatch={"t": lambda args: "ok"},
+    )  # fmt: skip
+    assert messages[-1]["role"] == "assistant" and messages[-1]["content"][0]["type"] == "text"

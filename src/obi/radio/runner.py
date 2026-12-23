@@ -84,6 +84,9 @@ RETRY_S = 5.0
 # SELECT against a table that is empty almost always.
 TX_REQUEST_POLL_S = 0.5
 
+#: An unchanged outage reason is re-logged this often (feature 142).
+OUTAGE_LOG_REPEAT_S = 3600.0
+
 # The repetition rule moved to obi.radio.garble (feature 133); re-exported here because
 # tests and the 088 notes reach it through the runner.
 __all__ = ["RadioRunner", "is_repetition_hallucination"]
@@ -388,6 +391,8 @@ class RadioRunner:
         self._stop = threading.Event()
         self._stt_lock = threading.Lock()
         self._outage_noted = False
+        self._outage_logged_text = ""
+        self._outage_logged_mono = 0.0
         # One monitor for the process lifetime — the TX gate holds a reference to it, so it
         # must survive source restarts; each source lifetime gets a fresh Segmenter.
         self.monitor = monitor or LevelMonitor()
@@ -526,10 +531,12 @@ class RadioRunner:
                 f"{self._settings.watchdog_fade_window} rx segments, floor "
                 f"{self._settings.watchdog_floor_s}s)"
             )
-            self._watchdog_progress()
-            threading.Thread(
-                target=self._stuck_guard_loop, name="radio-stuck-guard", daemon=True
-            ).start()
+        # 142: the stuck guard is NOT one of the capture-fault detectors `watchdog = false`
+        # switches off. It only asks whether the run loop still moves, so it always runs.
+        self._watchdog_progress()
+        threading.Thread(
+            target=self._stuck_guard_loop, name="radio-stuck-guard", daemon=True
+        ).start()
         # 122 R10: the policy is visible at startup, on or off, exactly once.
         if self._settings.capture_reopen_after_tx or self._settings.capture_reopen_max_uptime_s > 0:
             self._log(
@@ -1848,9 +1855,20 @@ class RadioRunner:
                 os._exit(70)
 
     def _note_outage(self, text: str) -> None:
-        """One Slack note per outage streak (FR-033); recovery is silent, like the watcher."""
+        """One Slack note per outage streak (FR-033); recovery is silent, like the watcher.
 
-        self._log(text)
+        142: the caller retries every few seconds, so an unchanged reason is logged once and then
+        hourly — an interface left unplugged for a season wrote 300 MB of the same line.
+        """
+
+        import time
+
+        now = time.monotonic()
+        repeat = self._outage_noted and text == self._outage_logged_text
+        if not repeat or now - self._outage_logged_mono >= OUTAGE_LOG_REPEAT_S:
+            self._log(text)
+            self._outage_logged_text = text
+            self._outage_logged_mono = now
         if self._outage_noted or self._notifier is None:
             self._outage_noted = True
             return

@@ -81,6 +81,23 @@ stub ctx (`mode:'window'`, params, `setTitle/setName/setBadge` → the corner st
 NOT `position:absolute`+`inset`, so it keeps its box even when a widget sets `host.style.position`
 (the OSPF map does — an absolute+inset host collapsed to zero height and blanked its canvas).
 
+## Terminal pictures (`cli_shot.py`)
+
+`docs/images/cli-*.png` and `dashboard-tui.png` are real `obi` commands run over a throwaway copy
+of the sanitized demo dataset, never live data: every obi path points at the copy, network calls
+are refused, and the clock is set to the dataset's own time. Commands that read devices live
+therefore cannot be pictured this way.
+
+```sh
+python tests/web_harness/shots/cli_shot.py                     # every shot -> docs/images/
+python tests/web_harness/shots/cli_shot.py --only cli-logs     # one of them
+python tests/web_harness/shots/cli_shot.py --try "audit status"  # see any command's output first
+
+# images are opaque to the identity guard, so gate their text before publishing
+mkdir /tmp/shots && python tests/web_harness/shots/cli_shot.py --text > /tmp/shots/shots.txt
+uv run obi demo gate /tmp/shots
+```
+
 ## XR media (`xr/`, with `readme_media.mjs`)
 
 The immersive viewer only renders inside a WebXR session, so its README media is captured

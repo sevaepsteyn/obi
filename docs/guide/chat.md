@@ -38,6 +38,7 @@ Exit codes add `3` (model unreachable / no key) and `4` (no inventory — run `o
 | `snmp_metrics` | Live spot read: present-moment port state, and devices the collector doesn't target. |
 | `query_health` | Hardware health (temperature, PSU, optics, disk) from the device-health store. |
 | `logs_query` | Ingested device syslog, filtered by host, severity, text and time window. See [logs.md](./logs.md). |
+| `status_history` | What changed on the status dashboard and when, including outages that are over. See [dashboard.md](./dashboard.md#status-history). |
 | `config_query` | Stored device configs. See [config-backup.md](./config-backup.md). |
 | `mesh_locate` | Meshtastic node positions as Black Rock City addresses. See [mesh.md](./mesh.md). |
 | `weather_forecast`, `gate_traffic` | Local weather and gate-traffic stores. See [weather-traffic.md](./weather-traffic.md). |
@@ -73,7 +74,7 @@ Chat is the one **cloud-dependent** feature: it needs network access to a reason
 [chat]
 # api_key = "sk-ant-..."                      # or set ANTHROPIC_API_KEY
 # model = "claude-sonnet-5"                   # default
-# max_tokens = 1024                           # default
+# max_tokens = 2048                           # default
 # context_file = "~/.config/obi/network.md"   # optional operator network context
 ```
 

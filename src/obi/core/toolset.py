@@ -1117,6 +1117,90 @@ def _dash_board_stale_after_s() -> float:
     return dash_core.STALE_MULTIPLIER * 60.0 + dash_core.STALE_GRACE_S
 
 
+def _status_history(ctx: ToolContext, args: dict[str, Any]) -> str:
+    """Search the recorded dashboard state changes (feature 144): a local file, no device."""
+
+    from obi.core import statushistory
+    from obi.core.config import default_dash_state_dir
+    from obi.core.logstore import parse_when
+
+    tz = ctx.config.logs.tzinfo() if ctx.config.logs is not None else UTC
+    bounds: dict[str, int] = {}
+    now = _utcnow()
+    for name, default in (("since", now - timedelta(days=1)), ("until", now)):
+        raw = args.get(name)
+        when = parse_when(raw, tz) if raw else default
+        if when is None:
+            return f"Could not read {name}={raw!r}; use '2h', '3d' or an ISO date/time."
+        bounds[name] = int(when.timestamp() * 1_000_000)
+    if bounds["since"] >= bounds["until"]:
+        return "The window is empty: 'since' must be before 'until'."
+    limit = args.get("limit")
+    settings = ctx.config.dash
+    state_dir = settings.state_dir if settings is not None else default_dash_state_dir()
+    path = state_dir.expanduser() / statushistory.HISTORY_FILE
+    if not path.exists():
+        return "No status history has been recorded yet; the dashboard cycle writes it."
+    try:
+        conn = statushistory.connect_readonly(path)
+        try:
+            found = statushistory.search(
+                conn,
+                since_us=bounds["since"],
+                until_us=bounds["until"],
+                item=str(args.get("item") or "").strip() or None,
+                signal=str(args.get("signal") or "").strip() or None,
+                limit=limit if isinstance(limit, int) and not isinstance(limit, bool) else 60,
+            )
+        finally:
+            conn.close()
+    except statushistory.StoreError as exc:
+        return f"Status history is unavailable: {exc}"
+    return statushistory.render(
+        found, since_us=bounds["since"], until_us=bounds["until"], tz=tz
+    )
+
+
+def _incidents_search(ctx: ToolContext, args: dict[str, Any]) -> str:
+    """Recorded incidents (feature 145): a local file, no device."""
+
+    from obi.core.incidents import history, service, store
+    from obi.core.logstore import parse_when
+
+    tz = ctx.config.logs.tzinfo() if ctx.config.logs is not None else UTC
+    path = service.incidents_db(ctx.config)
+    if not path.exists():
+        return "No incidents have been recorded yet; `obi incidents start` runs the recorder."
+    now = _utcnow()
+    since = parse_when(args["since"], tz) if args.get("since") else now - timedelta(days=7)
+    until = parse_when(args["until"], tz) if args.get("until") else now
+    if since is None or until is None or since >= until:
+        return "Could not read the window; use '2h', '3d' or ISO date/times, in order."
+    since_us, until_us = (int(w.timestamp() * 1_000_000) for w in (since, until))
+    try:
+        db = store.IncidentStore(path, readonly=True)
+        try:
+            name = str(args.get("id") or "").strip().upper()
+            if name:
+                found = db.incident(name)
+                if found is None:
+                    return f"No incident {name}."
+                return history.describe_fully(found, db.effects(name), tz)
+            text = str(args.get("about") or "").strip() or None
+            rows = db.find(since_us=since_us, until_us=until_us, text=text, limit=40)
+            blind = db.blind_periods(since_us, until_us)
+            started = db.first_us()
+        finally:
+            db.close()
+    except store.StoreError as exc:
+        return f"Incident records are unavailable: {exc}"
+    lines = [history.describe(i, tz) for i in rows] or ["No incidents in this window."]
+    lines += history.render_blind(blind, tz)
+    if started is not None and started > since_us:
+        lines.append(f"Recording began {datetime.fromtimestamp(started / 1e6, tz):%Y-%m-%d %H:%M}.")
+    return "\n".join(lines)
+
+
 def _dash_item_line(signal: str, item: Any, now_us: int) -> str:
     from obi.core.dash import _fmt_duration
 
@@ -3001,6 +3085,20 @@ def _wled_status(ctx: ToolContext, args: dict[str, Any]) -> str:
     return result
 
 
+def _bool_arg(args: dict[str, Any], key: str) -> bool | None:
+    """An on/off argument by meaning; ``None`` when absent, :class:`ValueError` when unclear."""
+
+    value = args.get(key)
+    if value is None or isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("true", "on", "yes", "1"):
+        return True
+    if text in ("false", "off", "no", "0"):
+        return False
+    raise ValueError(f"'{key}' must be true or false (got {value!r})")
+
+
 def _wled_set(ctx: ToolContext, args: dict[str, Any]) -> str:
     if ctx.wled_source is None:
         return _NO_WLED
@@ -3010,7 +3108,12 @@ def _wled_set(ctx: ToolContext, args: dict[str, Any]) -> str:
         value = args.get(key)
         return int(value) if value is not None else None
 
-    power = args.get("power")
+    # 142: bool("false") is True — text must be read by meaning, or the write is inverted.
+    try:
+        power = _bool_arg(args, "power")
+        dry_run = _bool_arg(args, "dry_run") or False
+    except ValueError as exc:
+        return f"error: {exc} — nothing was changed."
     return _wled_lighting(ctx).set_look(
         str(device) if device else None,
         color=str(args["color"]) if args.get("color") else None,
@@ -3024,8 +3127,8 @@ def _wled_set(ctx: ToolContext, args: dict[str, Any]) -> str:
         custom1_pct=_pct("custom1_pct"),
         custom2_pct=_pct("custom2_pct"),
         custom3_pct=_pct("custom3_pct"),
-        power=bool(power) if power is not None else None,
-        dry_run=bool(args.get("dry_run", False)),
+        power=power,
+        dry_run=dry_run,
         reason=ctx.question,
         actor=ctx.actor,
     )
@@ -3035,9 +3138,13 @@ def _wled_revert(ctx: ToolContext, args: dict[str, Any]) -> str:
     if ctx.wled_source is None:
         return _NO_WLED
     device = args.get("device")
+    try:
+        dry_run = _bool_arg(args, "dry_run") or False
+    except ValueError as exc:
+        return f"error: {exc} — nothing was changed."
     return _wled_lighting(ctx).revert(
         str(device) if device else None,
-        dry_run=bool(args.get("dry_run", False)),
+        dry_run=dry_run,
         reason=ctx.question,
         actor=ctx.actor,
     )
@@ -3393,6 +3500,78 @@ def build_tools() -> list[ToolDefinition]:
             handler=_query_health,
         ),
         ToolDefinition(
+            name="status_history",
+            description=(
+                "What CHANGED on obi's status dashboard, and when: every recorded state change "
+                "of device reachability, router-to-router link monitors, internet uplinks and "
+                "the data pipeline, with how long each state lasted, what was already down when "
+                "the window opened, and any period the dashboard was not running. Use it for "
+                "'when did X go down', 'how long was X down', 'what else changed around then', "
+                "and as the backbone of any 'what happened' answer. Reads a LOCAL file and "
+                "contacts no device. For the present state use dash_status."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "item": {
+                        "type": "string",
+                        "description": (
+                            "Optional: part of a device, link or uplink name. A site's name "
+                            "matches everything at that site."
+                        ),
+                    },
+                    "signal": {
+                        "type": "string",
+                        "description": "Optional: fleet, netwatch, ping, internet or pipeline.",
+                    },
+                    "since": {
+                        "type": "string",
+                        "description": (
+                            "Start: a lookback ('2h', '3d') or a local ISO date/time "
+                            "('2026-06-03T22:30'). Default: 1 day ago."
+                        ),
+                    },
+                    "until": {
+                        "type": "string",
+                        "description": "End, same formats. Default: now.",
+                    },
+                    "limit": {"type": "integer", "description": "Most changes to list (60)."},
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+            handler=_status_history,
+        ),
+        ToolDefinition(
+            name="incidents_search",
+            description=(
+                "Past and open INCIDENTS: failures obi has already grouped, each with the site or "
+                "link it started at, the sites cut off behind it, start, end, duration and any "
+                "cause a device logged. Use it first for 'what outages have we had', 'how often "
+                "does X go down' and 'what is going on'. Give an id (INC-0042) for its full "
+                "evidence. Reads a LOCAL file and contacts no device."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "about": {
+                        "type": "string",
+                        "description": "Optional: part of a site, link or device name.",
+                    },
+                    "id": {"type": "string", "description": "Optional: one incident in full."},
+                    "since": {
+                        "type": "string",
+                        "description": "Start: '2h', '3d' or a local ISO time. Default: 7 days.",
+                    },
+                    "until": {"type": "string", "description": "End, same formats. Default: now."},
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+            handler=_incidents_search,
+            requires=("incidents",),
+        ),
+        ToolDefinition(
             name="dash_status",
             description=(
                 "The network's CURRENT overall status from obi's status dashboard — the "
@@ -3631,8 +3810,8 @@ def build_tools() -> list[ToolDefinition]:
             description=(
                 "Search ingested DEVICE SYSLOG (RouterOS log lines the syslog-ng collectors "
                 "captured, mirrored and indexed locally). Use for 'what did X log', 'show me "
-                "errors/DHCP/OSPF events', 'what happened around <time>' questions. This is "
-                "HISTORICAL log text, not live health and not the inventory: for 'is X up right "
+                "errors/DHCP/OSPF events', and as ONE source for 'what happened' questions. This "
+                "is HISTORICAL log text, not live health and not the inventory: for 'is X up right "
                 "now' use routeros_status/uisp_status. Returns the most recent matching lines "
                 "(newest first), bounded — narrow with the filters. All filters optional; with "
                 "none, returns the most recent lines across all hosts."
@@ -4441,6 +4620,11 @@ WATCH_TOOL_NAMES = (
     # feature 118: the 095 board — lets an investigation open with the operator's own
     # rollup ("the dash already shows fleet red since 14:02"). A local read, unbudgeted.
     "dash_status",
+    # feature 145: the failures already grouped. Local read, unbudgeted.
+    "incidents_search",
+    # feature 144: what changed on that board and when, including outages already over. Local
+    # read, unbudgeted.
+    "status_history",
     # feature 110: site weather from the local snapshot store — a contacts-nothing read, so
     # unbudgeted; lets an investigation note "gusting 45 mph at the time" beside a link finding.
     "weather_forecast",
