@@ -18,6 +18,8 @@ recipients = ["Ops On-Call"]       # the COMPLETE pageable allowlist (people or 
 channels = ["C0XXXXXXXXX"]         # channel whose members may ask
 ```
 
+A page asked for in a DM is sent only with words the requester typed there: the text must be part of one of their messages, and they must have named the recipient. obi refuses anything else, including wording it proposed itself and text it read in a log.
+
 ## Use
 
 ```sh

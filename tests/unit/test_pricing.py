@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from obi.chat.agent import TurnUsage
+from obi.core.config import ChatSettings
 from obi.core.pricing import (
     CACHE_READ_MULTIPLIER,
     CACHE_WRITE_MULTIPLIER,
@@ -14,9 +15,9 @@ from obi.core.pricing import (
 
 
 def test_cost_matches_hand_calculation() -> None:
-    # sonnet-5 list price: $3/MTok in, $15/MTok out.
+    # sonnet-5 list price: $2/MTok in, $10/MTok out.
     usage = TurnUsage(input_tokens=1_000_000, output_tokens=100_000)
-    assert estimate_cost("claude-sonnet-5", usage) == pytest.approx(3.00 + 1.50)
+    assert estimate_cost("claude-sonnet-5", usage) == pytest.approx(2.00 + 1.00)
 
 
 def test_cache_classes_priced_at_their_multipliers() -> None:
@@ -26,7 +27,7 @@ def test_cache_classes_priced_at_their_multipliers() -> None:
         cache_creation_input_tokens=1_000_000,
         cache_read_input_tokens=1_000_000,
     )
-    expected = 3.00 * CACHE_WRITE_MULTIPLIER + 3.00 * CACHE_READ_MULTIPLIER
+    expected = 2.00 * CACHE_WRITE_MULTIPLIER + 2.00 * CACHE_READ_MULTIPLIER
     assert estimate_cost("claude-sonnet-5", usage) == pytest.approx(expected)
 
 
@@ -39,7 +40,7 @@ def test_typical_warm_turn() -> None:
         cache_read_input_tokens=11_620,
         model_calls=3,
     )
-    expected = (800 * 3.00 + 11_620 * 0.10 * 3.00 + 310 * 15.00) / 1_000_000
+    expected = (800 * 2.00 + 11_620 * 0.10 * 2.00 + 310 * 10.00) / 1_000_000
     assert estimate_cost("claude-sonnet-5", usage) == pytest.approx(expected)
 
 
@@ -53,5 +54,11 @@ def test_zero_usage_is_zero_cost() -> None:
 
 def test_operator_models_are_priced() -> None:
     # The shipped table must at least cover the configured default and its predecessor.
-    assert "claude-sonnet-5" in MODEL_PRICES  # [chat].model default
+    assert ChatSettings().model in MODEL_PRICES
+    assert "claude-sonnet-5" in MODEL_PRICES
     assert "claude-sonnet-4-6" in MODEL_PRICES
+
+
+def test_sonnet_5_6_cache_reads_cost_a_twentieth_of_input() -> None:
+    usage = TurnUsage(cache_read_input_tokens=1_000_000)
+    assert estimate_cost("claude-sonnet-5-6", usage) == pytest.approx(0.10)

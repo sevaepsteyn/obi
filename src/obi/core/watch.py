@@ -35,6 +35,7 @@ from obi.core.config import (
     duration_to_seconds,
 )
 from obi.core.filter import name_excludes
+from obi.core.llm import assistant_content
 from obi.core.maintenance import Maintenance
 from obi.core.models import AuditOutcome, AuditRecord, LogEvent, SourceOutcome, _utcnow
 
@@ -79,6 +80,11 @@ class UnjudgedRange:
 
 #: Failed judgements of one range, with the model reachable, before the watcher moves past it.
 MAX_JUDGE_ATTEMPTS = 3
+
+#: A cut-off reply is asked for again with this much more room (feature 147), up to the most the
+#: client accepts for a non-streamed reply.
+CUT_OFF_RETRY_FACTOR = 4
+CUT_OFF_RETRY_CEILING = 20_000
 
 
 @dataclass
@@ -575,8 +581,11 @@ class JudgeIncomplete(Exception):
     """The model replied but never delivered a complete report, so nothing is known about the
     window. Distinct from an empty report, which means "looked, nothing wrong" (feature 142)."""
 
-    def __init__(self, reason: str, *, tokens_in: int, tokens_out: int, calls: int) -> None:
+    def __init__(
+        self, reason: str, *, tokens_in: int, tokens_out: int, calls: int, cut_off: bool = False
+    ) -> None:
         super().__init__(reason)
+        self.cut_off = cut_off
         self.tokens_in = tokens_in
         self.tokens_out = tokens_out
         self.calls = calls
@@ -603,20 +612,6 @@ def _render_window(entries: list[WindowEntry]) -> str:
         lines.append(" ".join(line.splitlines()).replace(LOG_DATA_END, "[marker removed]"))
     lines.append(LOG_DATA_END)
     return "\n".join(lines)
-
-
-def _assistant_content(blocks: list[Any]) -> list[dict[str, Any]]:
-    from obi.core.llm import TextBlock, ToolUseBlock
-
-    content: list[dict[str, Any]] = []
-    for block in blocks:
-        if isinstance(block, TextBlock):
-            content.append({"type": "text", "text": block.text})
-        elif isinstance(block, ToolUseBlock):
-            content.append(
-                {"type": "tool_use", "id": block.id, "name": block.name, "input": block.input}
-            )
-    return content
 
 
 def _routeros_hosts(config: Config) -> set[str] | None:
@@ -779,8 +774,13 @@ def _judge(
     *,
     audit: AuditTrail,
     now: datetime,
+    conditions: list[str],
 ) -> tuple[list[WatchFinding], int, int, int]:
-    """Run the bounded judge/investigate loop. Returns (findings, tokens_in, tokens_out, calls)."""
+    """Run the bounded judge/investigate loop. Returns (findings, tokens_in, tokens_out, calls).
+
+    A reply that hits the length limit is asked for again with more room, and noted in
+    ``conditions`` whether or not that works (feature 147).
+    """
 
     from obi.core.drivers.mikrotik import MikrotikDriver
     from obi.core.drivers.siklu import SikluDriver
@@ -789,6 +789,8 @@ def _judge(
     from obi.core.drivers.sqlite_metrics import SqliteMetricsHistorySource
     from obi.core.drivers.uisp import UispController
     from obi.core.drivers.victoria import VictoriaMetricsSource
+    from obi.core.memory import facts_block
+    from obi.core.memory import from_config as memory_from_config
     from obi.core.prompt import watch_system_prompt
     from obi.core.toolset import (
         BUDGETED_LIVE_TOOL_NAMES,
@@ -842,7 +844,8 @@ def _judge(
 
     model = config.watch.model or config.chat.model
     max_tokens = config.watch.max_tokens
-    system = watch_system_prompt()
+    # feature 149: what the operator told obi may explain a finding; it can never remove one.
+    system = watch_system_prompt() + facts_block(memory_from_config(config))
     messages: list[dict[str, Any]] = [{"role": "user", "content": _render_window(entries)}]
 
     tokens_in = tokens_out = calls = 0
@@ -855,14 +858,33 @@ def _judge(
         calls += 1
         tokens_in += response.usage.input_tokens
         tokens_out += response.usage.output_tokens
-        messages.append({"role": "assistant", "content": _assistant_content(response.content)})
-
+        larger = min(max_tokens * CUT_OFF_RETRY_FACTOR, CUT_OFF_RETRY_CEILING)
+        if response.stop_reason == "max_tokens" and larger > max_tokens:
+            conditions.append(f"reply_cut_off: at {max_tokens} tokens, asked again with {larger}")
+            max_tokens = larger
+            response = client.create_message(
+                system=system, tools=tool_schemas, messages=messages, model=model,
+                max_tokens=max_tokens,
+            )  # fmt: skip
+            calls += 1
+            tokens_in += response.usage.input_tokens
+            tokens_out += response.usage.output_tokens
         if response.stop_reason == "max_tokens":
             # A report cut off mid-call parses as an empty or partial one — not a verdict.
+            conditions.append(f"reply_cut_off: at {max_tokens} tokens")
             raise JudgeIncomplete(
-                "the model's reply was cut off (raise [watch] max_tokens if this repeats)",
+                f"the model's reply was cut off at {max_tokens} tokens",
+                tokens_in=tokens_in, tokens_out=tokens_out, calls=calls, cut_off=True,
+            )
+        if response.stop_reason == "refusal":
+            # The model's safety checks stopped it; whatever it had written is not a verdict.
+            conditions.append("reply_refused: the model declined to analyze this window")
+            raise JudgeIncomplete(
+                "the model declined to analyze this window",
                 tokens_in=tokens_in, tokens_out=tokens_out, calls=calls,
             )
+        messages.append({"role": "assistant", "content": assistant_content(response.content)})
+
         uses = response.tool_uses()
         report = next((use for use in uses if use.name == REPORT_TOOL), None)
         if report is not None:
@@ -2258,6 +2280,32 @@ def _unjudged_skip_finding(gap: UnjudgedRange, reason: str, *, now: datetime) ->
     )
 
 
+def _cut_off_finding(gap: UnjudgedRange, lines: int, *, now: datetime) -> WatchFinding:
+    """Raised once per gap, as soon as the larger limit was not enough either (feature 147)."""
+
+    text = f"{lines} log line(s) after id {gap.after_id} are waiting to be analyzed"
+    return WatchFinding(
+        id="",
+        created_at=now,
+        device="watcher",
+        device_address=None,
+        window_start=now,
+        window_end=now,
+        severity="warning",
+        confidence="high",
+        summary=f"obi watch could not finish analyzing {lines} log line(s); they are kept",
+        description=(
+            f"The model's reply hit the length limit twice, so this run has no verdict on those "
+            f"lines. They will be analyzed again on the next run, together with newer ones. After "
+            f"{MAX_JUDGE_ATTEMPTS} failures they are skipped, and you will get a message naming "
+            f"them. If this repeats, raise `[watch] max_tokens`."
+        ),
+        evidence=[Evidence(kind="log", text=text, at=now, host="watcher")],
+        source="watchdog",
+        dedup_extra=f"cut-off:{gap.after_id}",
+    )
+
+
 def _pipeline_silent_finding(ingest_age_s: float, *, now: datetime) -> WatchFinding:
     """The ingest-stall alarm: nothing has been stored for longer than the threshold, so the
     watcher is blind for a different reason than a backlog (FR-012)."""
@@ -2505,7 +2553,7 @@ def _run_cycle_scoped(
     llm_findings: list[WatchFinding] = []
     tokens_in = tokens_out = llm_calls = 0
     judge_failure: str | None = None  # why this window has no verdict; None ⇒ it has one
-    counts_as_attempt = False
+    counts_as_attempt = cut_off = False
     if entries:
         if llm_client is None:
             conditions.append("llm_unavailable")
@@ -2515,13 +2563,14 @@ def _run_cycle_scoped(
 
             try:
                 llm_findings, tokens_in, tokens_out, llm_calls = _judge(
-                    config, llm_client, entries, audit=audit, now=now
+                    config, llm_client, entries, audit=audit, now=now, conditions=conditions
                 )
                 detail = "log window sent to cloud model"
             except JudgeIncomplete as exc:
                 conditions.append("llm_incomplete")
                 detail = judge_failure = str(exc)
                 counts_as_attempt = True
+                cut_off = exc.cut_off
                 tokens_in, tokens_out, llm_calls = exc.tokens_in, exc.tokens_out, exc.calls
             except ChatRejected as exc:  # reachable, but it will not take this window
                 conditions.append("llm_error")
@@ -2536,6 +2585,7 @@ def _run_cycle_scoped(
                 counts_as_attempt = True
 
     # 142: carry the gap beside the advancing cursor, or give up on it loudly.
+    # 147: a cut-off is also announced while the lines are still held.
     skip_findings: list[WatchFinding] = []
     if store_ok:
         if judge_failure is None or cursor_before is None or new_cursor_id is None:
@@ -2552,6 +2602,8 @@ def _run_cycle_scoped(
                 unjudged = None
             else:
                 unjudged = gap
+                if cut_off:
+                    skip_findings = [_cut_off_finding(gap, len(entries), now=now)]
 
     # Metrics-evaluation pass (feature 027): a deterministic, offline detector that runs beside the
     # LLM pass, independent of it (no cloud, no log window) — so a metric problem is caught even

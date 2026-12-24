@@ -39,7 +39,9 @@ HEARTBEAT_STALE_AFTER = HEARTBEAT_INTERVAL * 3  # 45 s: alive-but-no-beat ⇒ "p
 
 # The launchd PATH for supervised daemons: the venv bin (so `obi` resolves its own siblings) plus
 # the system dirs `obi web serve` needs to shell out to `openssl` for first-run cert generation.
-_SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+# Homebrew comes last: the radio's loudness stage needs its ffmpeg, and launchd's own PATH never has
+# it, but a Homebrew `openssl` must not replace the system one.
+_SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
 
 # The project develops features in worktrees under ~/src/obi-worktrees (docs/development/worktrees).
 # A supervised daemon must never point at one (deleted after the feature merges) — see FR-007.

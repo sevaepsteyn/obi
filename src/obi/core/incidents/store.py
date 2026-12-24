@@ -10,10 +10,11 @@ import json
 import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from obi.core.incidents.engine import CLOSED, HOUR, LIVE, Effect, Engine, Incident, Member, Sensor
+from obi.core.incidents.render import HOUR_US, RECUR_DAYS, Recurrence
 from obi.core.storebase import StoreError, apply_schema
 
 __all__ = ["INCIDENTS_FILE", "IncidentStore", "StoreError"]
@@ -58,6 +59,46 @@ CREATE TABLE IF NOT EXISTS blind (
 CREATE TABLE IF NOT EXISTS service (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 """
 
+_MIGRATIONS = (
+    # v2 (feature 148): messages. A batch is one attempt to send; it exists only until its outcome
+    # is known.
+    """
+    ALTER TABLE effects ADD COLUMN batch TEXT;
+    CREATE TABLE batches (
+        key TEXT PRIMARY KEY, text TEXT NOT NULL, names TEXT NOT NULL, own INTEGER NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE threads (
+        name TEXT PRIMARY KEY, ts TEXT NOT NULL, text TEXT NOT NULL, own INTEGER NOT NULL,
+        sent_us INTEGER NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE sent (id INTEGER PRIMARY KEY, at_us INTEGER NOT NULL);
+    CREATE INDEX idx_sent_at ON sent (at_us);
+    CREATE TABLE past (
+        origin_kind TEXT NOT NULL, origin TEXT NOT NULL, first_us INTEGER NOT NULL,
+        recovered_us INTEGER NOT NULL, PRIMARY KEY (origin_kind, origin, first_us)
+    ) WITHOUT ROWID;
+    CREATE INDEX idx_effects_due ON effects (state) WHERE state IN ('pending', 'sending');
+    """,
+)
+
+
+@dataclass(frozen=True)
+class Pending:
+    id: int
+    at_us: int
+    kind: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class Thread:
+    """The first message about ``name``. ``own`` is false when it is a shared summary."""
+
+    name: str
+    ts: str
+    text: str
+    own: bool
+
 
 def _dump(incident: Incident) -> str:
     return json.dumps(asdict(incident), default=sorted)
@@ -71,6 +112,7 @@ def load_incident(body: str) -> Incident:
         members[item] = Member(**{**member, "sites": tuple(member["sites"])}, sensors=sensors)
     raw["told"] = set(raw["told"])
     raw["behind"] = tuple(raw["behind"])
+    raw["left"] = tuple(raw.get("left", ()))
     raw["timeline"] = [(at, text) for at, text in raw["timeline"]]
     return Incident(**raw, members=members)
 
@@ -84,8 +126,12 @@ class IncidentStore:
             self.conn = sqlite3.connect(str(path), timeout=10.0, isolation_level=None)
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA synchronous=NORMAL")
-            apply_schema(self.conn, _SCHEMA)
+            apply_schema(self.conn, _SCHEMA, _MIGRATIONS)
         self._saved: dict[str, str] = {}
+
+    @property
+    def paused(self) -> bool:
+        return self.get("paused") == "1"
 
     def close(self) -> None:
         self.conn.close()
@@ -139,7 +185,11 @@ class IncidentStore:
             changed.append(i.id)
         self.conn.executemany(
             "INSERT INTO effects (at_us, incident, kind, reason, state) VALUES (?, ?, ?, ?, ?)",
-            [(at, e.incident, e.kind, e.reason, state) for at, e in effects],
+            # Readings (145 phase 4) do not exist yet: nothing is due for them.
+            [
+                (at, e.incident, e.kind, e.reason, state if e.kind != "read" else "silent")
+                for at, e in effects
+            ],
         )
         self.put("probes", json.dumps(engine.dump_probes()))
         return changed
@@ -168,6 +218,139 @@ class IncidentStore:
         engine.incidents = keep
         for name in gone:
             self._saved.pop(name, None)
+
+    # --- messages (feature 148) ------------------------------------------------------------
+
+    def pending(self) -> dict[str, list[Pending]]:
+        """What is due, by incident, oldest first."""
+
+        due: dict[str, list[Pending]] = {}
+        for name, number, at, kind, reason in self.conn.execute(
+            "SELECT incident, id, at_us, kind, reason FROM effects WHERE state = 'pending'"
+            " ORDER BY id"
+        ):
+            due.setdefault(name, []).append(Pending(int(number), int(at), kind, reason))
+        return due
+
+    def waiting_since(self) -> int | None:
+        row = self.conn.execute(
+            "SELECT MIN(at_us) FROM effects WHERE state IN ('pending', 'sending')"
+            " AND kind IN ('post', 'reply')"
+        ).fetchone()
+        return int(row[0]) if row[0] is not None else None
+
+    def settle(self, ids: list[int], state: str) -> None:
+        self.conn.executemany("UPDATE effects SET state = ? WHERE id = ?",
+                              [(state, i) for i in ids])  # fmt: skip
+
+    def withdraw(self, state: str) -> None:
+        """Nothing that waits will be sent: messages were paused or switched off."""
+
+        with self.transaction():
+            self.conn.execute(
+                "UPDATE effects SET state = ?, batch = NULL WHERE state IN ('pending', 'sending')",
+                (state,),
+            )
+            self.conn.execute("DELETE FROM batches")
+
+    def pause(self, paused: bool) -> None:
+        self.put("paused", "1" if paused else "0")
+        if paused:
+            self.withdraw("paused")
+
+    def begin(self, ids: list[int], key: str, text: str, names: list[str], *, own: bool) -> None:
+        with self.transaction():
+            self.conn.execute("INSERT OR REPLACE INTO batches VALUES (?, ?, ?, ?)",
+                              (key, text, json.dumps(names), int(own)))  # fmt: skip
+            self.conn.executemany(
+                "UPDATE effects SET state = 'sending', batch = ? WHERE id = ?",
+                [(key, i) for i in ids],
+            )
+
+    def batches(self) -> list[str]:
+        return [str(row[0]) for row in self.conn.execute("SELECT key FROM batches")]
+
+    def release(self, key: str) -> None:
+        """It was not delivered: due again."""
+
+        with self.transaction():
+            self.conn.execute(
+                "UPDATE effects SET state = 'pending', batch = NULL"
+                " WHERE batch = ? AND state = 'sending'",
+                (key,),
+            )
+            self.conn.execute("DELETE FROM batches WHERE key = ?", (key,))
+
+    def finish(self, key: str, ts: str, now_us: int) -> tuple[list[str], str]:
+        """It was delivered. The first message about an incident becomes its thread."""
+
+        with self.transaction():
+            text, raw, own = self.conn.execute(
+                "SELECT text, names, own FROM batches WHERE key = ?", (key,)
+            ).fetchone()
+            names = [str(name) for name in json.loads(raw)]
+            self.conn.execute(
+                "UPDATE effects SET state = 'done' WHERE batch = ? AND state = 'sending'", (key,)
+            )
+            if key.startswith("open:"):
+                self.conn.executemany(
+                    "INSERT OR REPLACE INTO threads VALUES (?, ?, ?, ?, ?)",
+                    [(name, ts, text, own, now_us) for name in names],
+                )
+            self.conn.execute("INSERT INTO sent (at_us) VALUES (?)", (now_us,))
+            self.conn.execute("DELETE FROM batches WHERE key = ?", (key,))
+        return names, str(text)
+
+    def sent_since(self, at_us: int) -> int:
+        row = self.conn.execute("SELECT COUNT(*) FROM sent WHERE at_us > ?", (at_us,)).fetchone()
+        return int(row[0])
+
+    def thread(self, name: str) -> Thread | None:
+        row = self.conn.execute(
+            "SELECT name, ts, text, own FROM threads WHERE name = ?", (name,)
+        ).fetchone()
+        return Thread(str(row[0]), str(row[1]), str(row[2]), bool(row[3])) if row else None
+
+    def add_thread(self, name: str, ts: str, text: str, now_us: int) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO threads VALUES (?, ?, ?, 1, ?)",
+                          (name, ts, text, now_us))  # fmt: skip
+
+    def drop_thread(self, name: str) -> None:
+        self.conn.execute("DELETE FROM threads WHERE name = ?", (name,))
+
+    def edited(self, name: str, text: str) -> None:
+        self.conn.execute("UPDATE threads SET text = ? WHERE name = ?", (text, name))
+
+    def recurrence(self, incident: Incident) -> Recurrence:
+        """When earlier outages of the same place in the last 30 days ended."""
+
+        window = (incident.origin_kind, incident.origin,
+                  incident.first_us - RECUR_DAYS * 24 * HOUR_US, incident.first_us)  # fmt: skip
+        rows = self.conn.execute(
+            "SELECT first_us, recovered_us FROM incidents WHERE origin_kind = ? AND origin = ?"
+            " AND first_us >= ? AND first_us < ? AND recovered_us IS NOT NULL"
+            " AND announced_us IS NOT NULL AND state NOT IN ('merged', 'blip')"
+            " UNION SELECT first_us, recovered_us FROM past WHERE origin_kind = ? AND origin = ?"
+            " AND first_us >= ? AND first_us < ? ORDER BY first_us",
+            (*window, *window),
+        )
+        return Recurrence(tuple(int(end) for _, end in rows))
+
+    def remember_past(self, incidents: Iterable[Incident]) -> int:
+        """Keep replayed outages from before recording began, for :meth:`recurrence`."""
+
+        limit = self.first_us()
+        rows = [
+            (i.origin_kind, i.origin, i.first_us, i.recovered_us)
+            for i in incidents
+            if i.announced_us is not None
+            and i.recovered_us is not None
+            and i.merged_into is None
+            and (limit is None or i.first_us < limit)
+        ]
+        with self.transaction():
+            self.conn.executemany("INSERT OR REPLACE INTO past VALUES (?, ?, ?, ?)", rows)
+        return len(rows)
 
     # --- periods without sight -------------------------------------------------------------
 

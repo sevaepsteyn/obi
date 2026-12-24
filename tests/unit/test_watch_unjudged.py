@@ -62,7 +62,7 @@ class _Bench:
         (None, "llm_unavailable"),
         (_Raises(ChatUnavailable("offline")), "llm_unavailable"),
         (_Raises(RuntimeError("boom")), "llm_error"),
-        (StubLLMClient([CUT_OFF]), "llm_incomplete"),
+        (StubLLMClient([CUT_OFF, CUT_OFF]), "llm_incomplete"),
         (StubLLMClient([text_response("looks fine")]), "llm_incomplete"),
     ],
     ids=["no-client", "offline", "error", "cut-off", "no-report"],
@@ -84,9 +84,46 @@ def test_failed_window_is_judged_next_run(tmp_path: Path, client: Any, condition
     assert idle.calls == []  # judged once, not forever
 
 
-def test_cut_off_reply_still_counts_its_tokens(tmp_path: Path) -> None:
-    run = _Bench(tmp_path).run(StubLLMClient([CUT_OFF]))
-    assert (run.tokens_input, run.tokens_output, run.llm_calls) == (5, 9, 1)
+def test_cut_off_reply_is_asked_for_again_with_more_room(tmp_path: Path) -> None:
+    bench = _Bench(tmp_path)
+    found = tool_response(
+        "report_findings",
+        {"findings": [{"device": "core-1", "severity": "warning", "summary": "ether1 down"}]},
+    )
+    client = StubLLMClient([CUT_OFF, found])
+    run = bench.run(client)
+
+    first, second = client.calls
+    assert (first["max_tokens"], second["max_tokens"]) == (16_000, 20_000)
+    assert second["messages"][0] == first["messages"][0]  # the same question
+    assert bench.store.load_unjudged() is None
+    assert [f.summary for f in bench.store.list_findings()] == ["ether1 down"]
+    # It worked, and it is still on record.
+    assert any(c.startswith("reply_cut_off") for c in run.conditions)
+
+
+def test_both_tries_count_their_tokens(tmp_path: Path) -> None:
+    run = _Bench(tmp_path).run(StubLLMClient([CUT_OFF, CUT_OFF]))
+    assert (run.tokens_input, run.tokens_output, run.llm_calls) == (10, 18, 2)
+
+
+def test_repeated_cut_off_is_announced_once_then_named_when_skipped(tmp_path: Path) -> None:
+    bench = _Bench(tmp_path)
+    told: list[list[str]] = []
+    for _ in range(3):
+        run = bench.run(StubLLMClient([CUT_OFF, CUT_OFF]))
+        told.append([f.summary for f in bench.store.list_findings() if f.id in run.finding_ids])
+    assert "1 log line(s); they are kept" in told[0][0]
+    assert told[1] == []
+    assert "skipped" in told[2][0]
+
+
+def test_no_second_try_when_the_limit_is_already_at_the_ceiling(tmp_path: Path) -> None:
+    bench = _Bench(tmp_path)
+    bench.cfg.watch.max_tokens = 20_000
+    client = StubLLMClient([CUT_OFF])
+    run = bench.run(client)
+    assert len(client.calls) == 1 and "llm_incomplete" in run.conditions
 
 
 def test_third_failure_skips_and_says_so(tmp_path: Path) -> None:

@@ -65,12 +65,14 @@ from obi.core.models import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from datetime import datetime, tzinfo
 
     from obi.core.audit import AuditTrail
     from obi.core.config import Config
     from obi.core.incidents.store import IncidentStore
     from obi.core.lighting import Lighting
+    from obi.core.memory import Memory
     from obi.core.metricstore import Series
     from obi.core.radiostore import Transmission as RadioTransmission
     from obi.core.service import CollectorHealth, LaunchdState, ServiceSpec
@@ -1171,11 +1173,17 @@ def chat(
         err.print(f"[yellow]warning:[/yellow] {warning}")
 
     if model is not None:
-        config.chat.model = model
+        config.chat.model, config.chat.follow_latest = model, False
     if max_tokens is not None:
         config.chat.max_tokens = max_tokens
 
-    from obi.chat.session import build_runtime, print_answer, run_interactive, run_once
+    from obi.chat.session import (
+        build_runtime,
+        for_operator,
+        print_answer,
+        run_interactive,
+        run_once,
+    )
     from obi.core import inventory as inv
     from obi.core.llm import ChatUnavailable
 
@@ -1196,6 +1204,7 @@ def chat(
         )
         raise typer.Exit(code=4)
 
+    runtime = for_operator(runtime, "chat")  # feature 149: this terminal is the operator's
     if question is None:
         with _audit_capture(config, "chat"):
             code = run_interactive(runtime, Console(), err)
@@ -1215,6 +1224,136 @@ def chat(
         sys.stdout.write(json_lib.dumps(payload) + "\n")
     else:
         print_answer(Console(), result.answer)  # 082: render markdown, don't parse [brackets]
+
+
+memory_app = typer.Typer(
+    no_args_is_help=True,
+    help="What obi has been told to remember. In a chat, say 'remember that …' or 'forget M3'.",
+)
+app.add_typer(memory_app, name="memory")
+
+
+def _memory(scope: Path | None) -> tuple[Config, Memory]:
+    from obi.core import memory as mem
+
+    setup_logging()
+    try:
+        config = load_config(scope or default_config_path())
+    except ConfigError as exc:
+        typer.echo(f"config error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    found = mem.from_config(config)
+    if found is None:
+        typer.echo("memory is switched off: [memory] enabled = false", err=True)
+        raise typer.Exit(code=2)
+    return config, found.written_by("operator", "cli")
+
+
+def _memory_change(scope: Path | None, change: Callable[[Memory], str]) -> None:
+    from obi.core.memory import MemoryRefused
+    from obi.core.memorystore import StoreError
+
+    config, memory = _memory(scope)
+    try:
+        with _audit_capture(config, "cli:memory"):
+            text = change(memory)
+    except (MemoryRefused, StoreError) as exc:
+        typer.echo(f"not changed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(text)
+
+
+def _memory_number(name: str) -> int:
+    digits = name.strip().upper().removeprefix("M")
+    if not digits.isdigit():
+        typer.echo(f"{name!r} is not a memory number like M12", err=True)
+        raise typer.Exit(code=2)
+    return int(digits)
+
+
+_MEMORY_SCOPE = typer.Option("--scope", help="Path to the config file (default: XDG config).")
+_MEMORY_UNTIL = typer.Option("--until", help="The last day it holds, YYYY-MM-DD.")
+
+
+@memory_app.command("list")
+def memory_list(
+    everything: Annotated[
+        bool, typer.Option("--all", help="Also what was forgotten, replaced or has run out.")
+    ] = False,
+    scope: Annotated[Path | None, _MEMORY_SCOPE] = None,
+) -> None:
+    """Show what obi remembers, who said it and when."""
+
+    from datetime import datetime
+
+    from obi.core.memorystore import MemoryStore, StoreError
+
+    _, memory = _memory(scope)
+    try:
+        facts = memory.facts()
+        if everything and memory.path.exists():
+            store = MemoryStore(memory.path, readonly=True)
+            try:
+                used = {f.id for f in facts}
+                facts = store.everything()
+            finally:
+                store.close()
+        else:
+            used = {f.id for f in facts}
+    except StoreError as exc:
+        typer.echo(f"memory is unreadable: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if not facts:
+        typer.echo("nothing yet: say 'remember that …' in a chat, or obi memory add")
+    for fact in facts:
+        day = datetime.fromtimestamp(fact.created_us / 1e6, memory.tz).date()
+        until = f", until {fact.until}" if fact.until else ""
+        note = ""
+        if fact.id not in used:
+            note = " [forgotten]" if fact.ended_us else " [ran out]"
+            note = f" [replaced by M{fact.replaced_by}]" if fact.replaced_by else note
+        typer.echo(f"{fact.name}  {fact.text}  ({fact.said_by}, {day}{until}){note}")
+
+
+@memory_app.command("add")
+def memory_add(
+    text: Annotated[str, typer.Argument(help="One fact, as a full sentence.")],
+    until: Annotated[str | None, _MEMORY_UNTIL] = None,
+    scope: Annotated[Path | None, _MEMORY_SCOPE] = None,
+) -> None:
+    """Tell obi something to remember."""
+
+    def add(memory: Memory) -> str:
+        fact, new = memory.save(text, until=until)
+        return f"{'remembered as' if new else 'already remembered as'} {fact.name}"
+
+    _memory_change(scope, add)
+
+
+@memory_app.command("replace")
+def memory_replace(
+    name: Annotated[str, typer.Argument(help="Its number, such as M12.")],
+    text: Annotated[str, typer.Argument(help="What it should say.")],
+    until: Annotated[str | None, _MEMORY_UNTIL] = None,
+    scope: Annotated[Path | None, _MEMORY_SCOPE] = None,
+) -> None:
+    """Correct a fact. The old one stays in the history."""
+
+    number = _memory_number(name)
+    _memory_change(
+        scope, lambda m: f"now {m.save(text, until=until, replaces=number)[0].name}: {text}"
+    )
+
+
+@memory_app.command("forget")
+def memory_forget(
+    name: Annotated[str, typer.Argument(help="Its number, such as M12.")],
+    scope: Annotated[Path | None, _MEMORY_SCOPE] = None,
+) -> None:
+    """Stop using a fact. It stays in the history."""
+
+    number = _memory_number(name)
+    _memory_change(scope, lambda m: f"forgotten: {m.forget(number).text}")
 
 
 icmp_app = typer.Typer(
@@ -1466,7 +1605,6 @@ def store_compact(
     Nothing is removed until its archive has been read back and matched. Safe to interrupt.
     """
 
-    from collections.abc import Callable
     from functools import partial
 
     from obi.core import storekeep
@@ -3285,7 +3423,7 @@ def voice_talk(
         err.print(f"[yellow]warning:[/yellow] {warning}")
 
     if model is not None:
-        config.chat.model = model
+        config.chat.model, config.chat.follow_latest = model, False
     if max_tokens is not None:
         config.chat.max_tokens = max_tokens
     if stt_model is not None:
@@ -3293,7 +3431,7 @@ def voice_talk(
     if tts_voice is not None:
         config.voice.tts_voice = tts_voice
 
-    from obi.chat.session import build_runtime
+    from obi.chat.session import build_runtime, for_operator
     from obi.core import inventory as inv
     from obi.core.llm import ChatUnavailable
     from obi.voice.audio import SounddeviceRecorder, ensure_input_device
@@ -3303,7 +3441,7 @@ def voice_talk(
     from obi.voice.tts import SaySpeaker
 
     try:
-        runtime = build_runtime(config)
+        runtime = for_operator(build_runtime(config), "voice")
     except ChatUnavailable as exc:
         err.print(f"[red]voice unavailable:[/red] {exc}")
         raise typer.Exit(code=3) from exc
@@ -7086,7 +7224,7 @@ def watch_run(
     ``slack_min_severity``) are also DM'd to the operator — best-effort, never failing the cycle.
     """
 
-    setup_logging()
+    logger = setup_logging()
     err = Console(stderr=True)
     config = _load_logs_config(scope or default_config_path(), err)
 
@@ -7117,7 +7255,20 @@ def watch_run(
 
         notifier = SlackNotifier.from_config(config)
 
-    from obi.core.audit import recorder_from_config
+    from obi.core.audit import audit_scope, recorder_from_config
+
+    recorder = recorder_from_config(config)
+    if llm_client is not None and config.chat.follow_latest and not dry_run:
+        from obi.core.latest_model import follow_latest
+        from obi.core.llm import AuditedLLMClient
+
+        try:
+            with audit_scope(recorder, "watch", f"model-check-{_utcnow():%Y%m%dT%H%M%SZ}"):
+                config.chat.model = follow_latest(
+                    config, llm_client, AuditedLLMClient(llm_client), notifier, now=_utcnow()
+                )
+        except Exception:  # noqa: BLE001 - the watcher's own job comes first; tried again next run
+            logger.exception("newest-model check failed")
 
     run = run_cycle(
         config,
@@ -7129,7 +7280,7 @@ def watch_run(
         since_now=since_now,
         dry_run=dry_run,
         # feature 042: the cycle opens its own watch-<run> capture scope over this recorder.
-        recorder=recorder_from_config(config),
+        recorder=recorder,
     )
     if json_output:
         sys.stdout.write(json_lib.dumps(run_to_dict(run)) + "\n")
@@ -7243,6 +7394,9 @@ def watch_status(
 
     console = Console()
     console.print(f"watch enabled: {config.watch.enabled}")
+    model = config.watch.model or config.chat.model
+    following = config.chat.follow_latest and not config.watch.model
+    console.print(f"model: {model} ({'newest Sonnet' if following else 'set in the config'})")
     if last is None:
         console.print("watch has not run yet.")
     else:
@@ -7653,7 +7807,7 @@ def _incidents_config(scope: Path | None) -> Config:
 
 @incidents_app.command("run")
 def incidents_run(scope: Annotated[Path | None, _SCOPE_OPT] = None) -> None:
-    """Record incidents as they happen, in the foreground. Sends nothing (stage "silent")."""
+    """Record incidents as they happen, in the foreground; in stage "alongside", also send them."""
 
     import fcntl
     import signal
@@ -7677,7 +7831,8 @@ def incidents_run(scope: Annotated[Path | None, _SCOPE_OPT] = None) -> None:
     beacon = Heartbeat(
         incidents_spec().heartbeat_path, name="incidents", report_ttl=HEARTBEAT_STALE_AFTER
     )
-    typer.echo(f"obi incidents: recording only; {len(service.tails)} live log(s)")
+    doing = "recording only" if service.sender is None else "recording and sending messages"
+    typer.echo(f"obi incidents: {doing}; {len(service.tails)} live log(s)")
     beacon.start()
     try:
         code = incidents.run(
@@ -7740,12 +7895,13 @@ def incidents_status(scope: Annotated[Path | None, _SCOPE_OPT] = None) -> None:
     """Is it recording, can it see the network, and which live logs is it following?"""
 
     import json
+    from datetime import UTC, datetime
 
     config = _incidents_config(scope)
     _svc_status("incidents", scope)
     store = _incident_store(config)
     try:
-        raw = store.get("status")
+        raw, paused = store.get("status"), store.paused
     finally:
         store.close()
     if raw is None:
@@ -7755,8 +7911,43 @@ def incidents_status(scope: Annotated[Path | None, _SCOPE_OPT] = None) -> None:
         f"\nstage {state['stage']}, {state['mode']}: {state['open']} open; "
         f"map of {state['sites']} sites and {state['links']} links"
     )
+    if paused:
+        typer.echo("  messages are PAUSED: obi incidents resume")
+    if state.get("waiting_since"):
+        tz = config.logs.tzinfo() if config.logs else UTC
+        since = datetime.fromtimestamp(state["waiting_since"] / 1e6, tz)
+        typer.echo(f"  messages waiting to be sent since {since:%m-%d %H:%M}")
     for name, tail in state["tails"].items():
         typer.echo(f"  {name}: {'live' if tail['connected'] else tail['error'] or 'no lines yet'}")
+
+
+def _incidents_pause(scope: Path | None, paused: bool) -> None:
+    from obi.core.incidents.service import incidents_db
+    from obi.core.incidents.store import IncidentStore
+
+    config = _incidents_config(scope)
+    store = IncidentStore(incidents_db(config))
+    try:
+        store.pause(paused)
+    finally:
+        store.close()
+    _svc_audit(config, "incidents_pause" if paused else "incidents_resume", "incidents", ok=True)
+
+
+@incidents_app.command("pause")
+def incidents_pause(scope: Annotated[Path | None, _SCOPE_OPT] = None) -> None:
+    """Send no incident messages until `resume`. Recording goes on; other alerts are unchanged."""
+
+    _incidents_pause(scope, True)
+    typer.echo("paused: incidents are still recorded. What happens meanwhile is not sent later.")
+
+
+@incidents_app.command("resume")
+def incidents_resume(scope: Annotated[Path | None, _SCOPE_OPT] = None) -> None:
+    """Send incident messages again, from the next news on."""
+
+    _incidents_pause(scope, False)
+    typer.echo("resumed")
 
 
 @incidents_app.command("list")
@@ -7838,6 +8029,10 @@ def incidents_replay(
         bool,
         typer.Option(help="Apply today's maintenance list; turn off for an earlier season."),
     ] = True,
+    save: Annotated[
+        bool,
+        typer.Option("--save", help='Keep them as past outages, for "8th time in 30 days".'),
+    ] = False,
     scope: Annotated[
         Path | None,
         typer.Option("--scope", help="Path to the config/scope file (default: XDG config)."),
@@ -7893,7 +8088,18 @@ def incidents_replay(
         typer.echo(f"log store unavailable: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     days = (end_us - start_us) / 86_400_000_000
-    typer.echo(history.render_replay(replay(events, sites), tz, days))
+    result = replay(events, sites)
+    typer.echo(history.render_replay(result, tz, days))
+    if save:
+        from obi.core.incidents.service import incidents_db
+        from obi.core.incidents.store import IncidentStore
+
+        store = IncidentStore(incidents_db(config))
+        try:
+            kept = store.remember_past(result.engine.incidents)
+        finally:
+            store.close()
+        typer.echo(f"kept {kept} past outages from before recording began")
 
 
 @mcp_app.command("serve")

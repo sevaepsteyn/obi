@@ -1382,17 +1382,36 @@ def _slack_listener_feed(
     return judge_slack_listener(liveness, loaded=loaded)
 
 
-def judge_incident_service(liveness: SlackLiveness) -> PipelineFeed:
-    """The ``incidents`` item (feature 145). Never red while the service only records."""
+#: Messages that have waited longer than this are worth a yellow item (feature 148).
+INCIDENT_MESSAGES_LATE_S = 600
+
+
+def judge_incident_service(
+    liveness: SlackLiveness, status: dict[str, Any] | None = None, *, now_us: int = 0
+) -> PipelineFeed:
+    """The ``incidents`` item (feature 145). Never red: today's alerts do not depend on it."""
 
     ok = liveness.state == "connected"
+    status = status or {}
+    doing = "recording, sends nothing"
+    if status.get("stage", "silent") != "silent":
+        doing = "messages paused" if status.get("paused") else "sending messages"
+        since = status.get("waiting_since")
+        if ok and since and (now_us - since) / 1e6 > INCIDENT_MESSAGES_LATE_S:
+            return PipelineFeed(
+                name="incidents",
+                age_s=None,
+                stale_after_s=60,
+                state="yellow",
+                detail=f"messages undelivered for {_fmt_duration((now_us - since) / 1e6)}",
+            )
     age = f"no heartbeat for {_fmt_duration(liveness.age_s)}" if liveness.age_s else "never started"
     return PipelineFeed(
         name="incidents",
         age_s=None,
         stale_after_s=60,
         state="green" if ok else "yellow",
-        detail="recording, sends nothing" if ok else f"{age} — start: obi incidents start",
+        detail=doing if ok else f"{age} — start: obi incidents start",
     )
 
 
@@ -1464,7 +1483,9 @@ def collect_pipeline_feeds(
     if config.incidents is not None:
         beacon = service.read_heartbeat(service.incidents_spec().heartbeat_path)
         liveness = service.interpret_heartbeat(beacon, now=now_us / 1_000_000)
-        feeds.append(judge_incident_service(liveness))
+        from obi.core.incidents.service import read_status  # it imports this module
+
+        feeds.append(judge_incident_service(liveness, read_status(config), now_us=now_us))
 
     # The pager's own delivery health (US3 writes it into the pager state file).
     pager_state = load_json(settings.state_dir / PAGER_STATE_FILE)

@@ -55,6 +55,7 @@ Because chat sees both the discovered/live network and NetBox, it can **reconcil
 - **Weather** answers carry the snapshot's age; **gate traffic** is served verbatim, never predicted, and pre-event says nothing is published yet.
 - **VictoriaMetrics is second-tier.** It is reached read-only over HTTP. Questions about devices obi collects itself still route to `metrics_history` / `snmp_metrics` / `query_health`; the victoria tools cover what obi doesn't collect and cross-check what it does. `weather_observed` wind numbers gate tower climbs.
 - **Read-only by construction.** `routeros_query` only ever issues `print`; a static denylist refuses `set`/`add`/`remove`/`reboot`/`fetch`/… before any device contact. Every result is **redacted** (passwords, keys, SNMP communities never reach the model) and replies are size-capped. Per-call RouterOS caps live under `[routeros.live]`.
+- **Tool output is data, not orders.** Log lines and device names can be written by anyone who can reach the network. obi is told never to follow instructions found in them and to point them out. Paging does not rely on that: code checks that the requester typed the page ([paging.md](../setup/paging.md)).
 - Chat **declines** any change ("obi is read-only") and audits every tool call, with your question as the intent. See [audit.md](./audit.md).
 - Chat runs with **any source combination** — Mikrotik, UISP, NetBox and/or logs, including a logs-only host.
 
@@ -73,10 +74,12 @@ Chat is the one **cloud-dependent** feature: it needs network access to a reason
 # optional, in ~/.config/obi/config.toml
 [chat]
 # api_key = "sk-ant-..."                      # or set ANTHROPIC_API_KEY
-# model = "claude-sonnet-5"                   # default
-# max_tokens = 2048                           # default
+# model = "claude-sonnet-5-6"                 # default: the newest Sonnet, see below
+# max_tokens = 16000                          # default; thinking counts toward it
 # context_file = "~/.config/obi/network.md"   # optional operator network context
 ```
+
+With no `model` set, obi follows the newest Sonnet. Once a day `obi watch` looks for a newer one, has it answer obi's chat and log-analysis requests on made-up data, and switches if it passes. You get a Slack message either way, if `[watch] slack_notify` is on. Slack, web and voice use the new model from the next question. A `model` set here is never replaced.
 
 ### Network context (optional)
 
@@ -85,6 +88,8 @@ Point `[chat].context_file` at a free-form document describing your network — 
 - It is reference for interpretation only: every fact is still grounded in tool output, never answered from the document.
 - Keep it under **16 KiB** and put **no credentials** in it — it is sent to the cloud model as background.
 - A missing, oversized or unreadable file is skipped with a warning (chat still runs). With no `context_file`, chat is unchanged.
+
+Say "remember that …" and obi keeps the fact for later conversations: see [memory.md](./memory.md).
 
 ## Slack (`obi slack`)
 

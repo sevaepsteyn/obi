@@ -276,7 +276,7 @@ class VoiceWebApp:
         # failure omits the key — the answer always wins (FR-013). TTS below renders only
         # ``outcome.answer``, so the report is never spoken (FR-014).
         try:
-            answer["report"] = web_report(outcome, self.runtime.model)
+            answer["report"] = web_report(outcome, outcome.model)
         except Exception:  # noqa: BLE001 - report chrome must never block the reply
             logger.exception("voice-web turn report assembly failed")
         if speak:

@@ -61,7 +61,7 @@ def test_radio_defaults_are_the_calibrated_reference(tmp_path: Path) -> None:
     assert r.stt_model == "mlx-community/whisper-large-v3-turbo"
     assert r.tts_voice is None and r.tts_rate is None
     assert r.model is None  # None ⇒ inherit [chat].model (watch pattern)
-    assert r.max_tokens == 600
+    assert r.max_tokens == 4096
     assert r.live_calls == 3
     assert r.slack_user is None
     assert r.db_path.name == "radio.db"

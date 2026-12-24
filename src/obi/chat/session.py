@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from rich.console import Console
@@ -29,7 +29,10 @@ from obi.core.drivers.sqlite_metrics import SqliteMetricsHistorySource
 from obi.core.drivers.uisp import UispController
 from obi.core.drivers.unifi_network import UnifiNetworkController
 from obi.core.drivers.victoria import VictoriaMetricsSource
+from obi.core.latest_model import active_model
 from obi.core.llm import AnthropicLLMClient, AuditedLLMClient, ChatUnavailable, LLMClient
+from obi.core.memory import Memory, prompt_block, turn_tools
+from obi.core.memory import from_config as memory_from_config
 from obi.core.prompt import system_prompt
 from obi.core.toolset import (
     ConfigBackupSource,
@@ -74,6 +77,11 @@ class ChatRuntime:
     system: str
     context_warning: str | None = None
     context_loaded: bool = False
+    # feature 149: what obi was told to remember. The surface names its writer; without one it can
+    # only read. ``None``: no memory at all (the radio, or switched off).
+    memory: Memory | None = None
+    # feature 153: ask() looks up the newest Sonnet in use each turn; ``model`` is ignored.
+    follow_latest: bool = False
 
 
 def build_tool_context(config: Config) -> ToolContext:
@@ -201,7 +209,17 @@ def build_runtime(config: Config) -> ChatRuntime:
         system=system_prompt(context.text, config=config),
         context_warning=context.warning,
         context_loaded=context.text is not None,
+        memory=memory_from_config(config),
+        follow_latest=config.chat.follow_latest,
     )
+
+
+def for_operator(runtime: ChatRuntime, surface: str, name: str = "operator") -> ChatRuntime:
+    """The same runtime where the person asking is known to be the operator (feature 149)."""
+
+    if runtime.memory is None:
+        return runtime
+    return replace(runtime, memory=runtime.memory.written_by(name, surface))
 
 
 def ask(
@@ -223,16 +241,28 @@ def ask(
         summary=_first_line(question),
         payload={"direction": "in", "content": question, "peer": runtime.ctx.actor},
     )
-    result = run_conversation(
-        client=runtime.client,
-        system=runtime.system,
-        tools=[tool.schema() for tool in runtime.tools],
-        messages=messages,
-        model=runtime.model,
-        max_tokens=runtime.max_tokens,
-        dispatch=build_dispatch(runtime.ctx, runtime.tools),
-        on_tool=on_tool,
-    )
+    # feature 149: the facts are read each turn, so a change is known everywhere at once. The tools
+    # that change them exist only in a turn whose own message asks for it, never in a builder.
+    extra, changes = turn_tools(runtime.memory, question, messages)
+    tools = [*runtime.tools, *extra]
+    model = active_model() if runtime.follow_latest else runtime.model
+    try:
+        result = run_conversation(
+            client=runtime.client,
+            system=runtime.system + prompt_block(runtime.memory, question),
+            tools=[tool.schema() for tool in tools],
+            messages=messages,
+            model=model,
+            max_tokens=runtime.max_tokens,
+            dispatch=build_dispatch(runtime.ctx, tools),
+            on_tool=on_tool,
+        )
+    except ChatUnavailable as exc:
+        if not changes.lines:
+            raise
+        raise ChatUnavailable(changes.told(str(exc))) from exc  # it was changed all the same
+    result.model = model
+    result.answer = changes.told(result.answer)
     record_event(
         "human_message",
         summary=_first_line(result.answer),

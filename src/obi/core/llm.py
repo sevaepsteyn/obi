@@ -42,7 +42,47 @@ class ToolUseBlock:
     input: dict[str, Any]
 
 
-ContentBlock = TextBlock | ToolUseBlock
+@dataclass
+class ThinkingBlock:
+    """The model's reasoning, kept only so it can be sent back exactly as it came (feature 151).
+
+    The API ties each block to everything before it, so it is valid only while the system prompt,
+    the tools and the earlier messages stay the same: within one question's tool loop.
+    """
+
+    raw: dict[str, Any]
+
+
+ContentBlock = TextBlock | ToolUseBlock | ThinkingBlock
+
+THINKING_TYPES = ("thinking", "redacted_thinking")
+
+
+def assistant_content(blocks: list[ContentBlock]) -> list[dict[str, Any]]:
+    """The assistant turn to append to the history, in wire form."""
+
+    content: list[dict[str, Any]] = []
+    for block in blocks:
+        if isinstance(block, ThinkingBlock):
+            content.append(block.raw)
+        elif isinstance(block, TextBlock):
+            content.append({"type": "text", "text": block.text})
+        else:
+            content.append(
+                {"type": "tool_use", "id": block.id, "name": block.name, "input": block.input}
+            )
+    return content
+
+
+def without_thinking(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``messages`` with every thinking block left out; the input is not changed."""
+
+    return [
+        {**m, "content": [b for b in m["content"] if b.get("type") not in THINKING_TYPES]}
+        if isinstance(m["content"], list)
+        else m
+        for m in messages
+    ]
 
 
 @dataclass
@@ -115,6 +155,16 @@ class AnthropicLLMClient:
             self._client = anthropic.Anthropic(api_key=self._api_key)
         return self._client
 
+    def list_models(self) -> list[str]:
+        """Every model id this key can use (feature 153); costs no tokens."""
+
+        import anthropic
+
+        try:
+            return [str(m.id) for m in self._ensure_client().models.list(limit=100)]
+        except anthropic.APIError as exc:
+            raise ChatUnavailable(f"could not list the models: {exc}") from exc
+
     def create_message(
         self,
         *,
@@ -135,10 +185,8 @@ class AnthropicLLMClient:
                 system=cached_system,
                 tools=_with_cache_control(tools),
                 messages=messages,
-                # Sonnet 5 turns adaptive thinking ON when the parameter is omitted (Sonnet 4.6
-                # ran thinking-off). Keep it off explicitly so thinking tokens don't eat into our
-                # small max_tokens budgets and truncate the answer — preserves prior behavior.
-                thinking={"type": "disabled"},
+                # No `thinking` or effort: the model's defaults apply (feature 151). Thinking
+                # counts toward max_tokens, so the limits in config leave room for it.
             )
         except anthropic.AuthenticationError as exc:
             raise ChatUnavailable(
@@ -185,6 +233,8 @@ class AuditedLLMClient:
 
         from obi.core.audit import record_event
 
+        # Thinking arrives as an opaque signature with no readable text: nothing to audit.
+        audited = without_thinking(messages)
         start = time.monotonic()
         try:
             response = self._inner.create_message(
@@ -197,7 +247,7 @@ class AuditedLLMClient:
                 payload={
                     "model": model,
                     "system": system,
-                    "messages": messages,
+                    "messages": audited,
                     "tool_names": [str(t.get("name", "?")) for t in tools],
                 },
                 duration_ms=(time.monotonic() - start) * 1000.0,
@@ -215,9 +265,11 @@ class AuditedLLMClient:
             payload={
                 "model": model,
                 "system": system,
-                "messages": messages,
+                "messages": audited,
                 "tool_names": [str(t.get("name", "?")) for t in tools],
-                "response": _blocks_to_payload(response.content),
+                "response": assistant_content(
+                    [b for b in response.content if not isinstance(b, ThinkingBlock)]
+                ),
                 "stop_reason": response.stop_reason,
                 "input_tokens": response.usage.input_tokens,
                 "output_tokens": response.usage.output_tokens,
@@ -227,20 +279,6 @@ class AuditedLLMClient:
             duration_ms=(time.monotonic() - start) * 1000.0,
         )
         return response
-
-
-def _blocks_to_payload(blocks: list[ContentBlock]) -> list[dict[str, Any]]:
-    """Serialize normalized response blocks for the audit payload (mirrors the wire shape)."""
-
-    out: list[dict[str, Any]] = []
-    for block in blocks:
-        if isinstance(block, TextBlock):
-            out.append({"type": "text", "text": block.text})
-        else:
-            out.append(
-                {"type": "tool_use", "id": block.id, "name": block.name, "input": block.input}
-            )
-    return out
 
 
 def _with_cache_control(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -259,7 +297,9 @@ def _to_response(message: Any) -> LLMResponse:
     blocks: list[ContentBlock] = []
     for block in getattr(message, "content", []) or []:
         block_type = getattr(block, "type", None)
-        if block_type == "text":
+        if block_type in THINKING_TYPES:
+            blocks.append(ThinkingBlock(raw=block.to_dict()))
+        elif block_type == "text":
             blocks.append(TextBlock(text=str(getattr(block, "text", ""))))
         elif block_type == "tool_use":
             blocks.append(

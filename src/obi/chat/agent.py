@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from obi.core.llm import LLMClient, LLMResponse, TextBlock, ToolUseBlock
+from obi.core.llm import LLMClient, LLMResponse, assistant_content, without_thinking
 
 # A safety bound so a misbehaving model cannot loop forever calling tools.
 MAX_TOOL_ITERATIONS = 12
@@ -70,6 +70,8 @@ class ConversationResult:
     tools_used: list[str] = field(default_factory=list)
     tool_calls: list[ToolCall] = field(default_factory=list)
     usage: TurnUsage = field(default_factory=TurnUsage)
+    #: The model that answered (feature 153: it can change while a surface is running).
+    model: str = ""
 
 
 #: What the user sees when the reply was cut off mid-lookup (feature 142).
@@ -79,20 +81,8 @@ CUT_OFF_NOTICE = (
 )
 #: The same, when it was the written answer that hit the length limit (feature 144).
 CUT_SHORT_NOTICE = "(cut short at the length limit — ask me to continue)"
-
-
-def _assistant_content(blocks: list[Any]) -> list[dict[str, Any]]:
-    """Rebuild the assistant message content (in wire form) from normalized blocks."""
-
-    content: list[dict[str, Any]] = []
-    for block in blocks:
-        if isinstance(block, TextBlock):
-            content.append({"type": "text", "text": block.text})
-        elif isinstance(block, ToolUseBlock):
-            content.append(
-                {"type": "tool_use", "id": block.id, "name": block.name, "input": block.input}
-            )
-    return content
+#: The model's safety checks stopped the reply (feature 151).
+REFUSED_NOTICE = "(the reasoning model declined to answer that — try rephrasing it)"
 
 
 def run_conversation(
@@ -108,6 +98,24 @@ def run_conversation(
 ) -> ConversationResult:
     """Run the loop to a final answer, appending each turn to ``messages`` as it goes."""
 
+    try:
+        return _run_loop(client, system, tools, messages, model, max_tokens, dispatch, on_tool)
+    finally:
+        # 151: the next question may come with other tools or another prompt, and a thinking block
+        # sent back after such a change makes the API reject the conversation.
+        messages[:] = without_thinking(messages)
+
+
+def _run_loop(
+    client: LLMClient,
+    system: str,
+    tools: list[dict[str, Any]],
+    messages: list[dict[str, Any]],
+    model: str,
+    max_tokens: int,
+    dispatch: Dispatch,
+    on_tool: OnTool | None,
+) -> ConversationResult:
     tools_used: list[str] = []
     tool_calls: list[ToolCall] = []
     usage = TurnUsage()
@@ -126,15 +134,18 @@ def run_conversation(
                 # never run, and a tool_use without its tool_result makes the API reject every
                 # later turn of this conversation — so it must never reach the history.
                 answer = f"{answer}\n\n{CUT_OFF_NOTICE}" if answer.strip() else CUT_OFF_NOTICE
-            elif response.stop_reason == "max_tokens" and answer.strip():
-                answer = f"{answer}\n\n{CUT_SHORT_NOTICE}"
+            elif response.stop_reason == "refusal":
+                answer = f"{answer}\n\n{REFUSED_NOTICE}" if answer.strip() else REFUSED_NOTICE
+            elif response.stop_reason == "max_tokens":
+                # With no text at all, thinking used up the whole limit.
+                answer = f"{answer}\n\n{CUT_SHORT_NOTICE}" if answer.strip() else CUT_OFF_NOTICE
             # The API also rejects an empty assistant turn, hence the placeholder.
             text = answer if answer.strip() else "(no answer)"
             messages.append({"role": "assistant", "content": [{"type": "text", "text": text}]})
             return ConversationResult(
                 answer=answer, tools_used=tools_used, tool_calls=tool_calls, usage=usage
             )
-        messages.append({"role": "assistant", "content": _assistant_content(response.content)})
+        messages.append({"role": "assistant", "content": assistant_content(response.content)})
 
         results: list[dict[str, Any]] = []
         for use in tool_uses:

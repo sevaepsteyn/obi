@@ -47,6 +47,19 @@ def test_specs_have_stable_labels_verbs_and_paths() -> None:
     assert svc.spec_for("incidents") == incidents and incidents in svc.all_specs()
 
 
+def test_every_service_finds_homebrew_tools_after_the_system_ones(tmp_path: Path) -> None:
+    # `obi radio start` wrote a plist without ffmpeg's directory: quiet transmissions (092).
+    for spec in svc.all_specs():
+        plist = plistlib.loads(
+            svc.render_plist(
+                spec, obi_exec=tmp_path / "obi", run_at_login=True, environment={}, workdir=tmp_path
+            )
+        )
+        path = plist["EnvironmentVariables"]["PATH"].split(":")
+        assert path[0] == str(tmp_path.resolve())
+        assert path.index("/usr/bin") < path.index("/opt/homebrew/bin")
+
+
 def test_radio_plist_is_standard_process_type(tmp_path: Path) -> None:
     # feature 088: continuous capture + on-device STT must never run darwin-bg (the 088-on-main
     # QoS lesson); ProcessType Standard is asserted for the radio daemon specifically.

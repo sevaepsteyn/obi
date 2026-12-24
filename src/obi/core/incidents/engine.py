@@ -111,12 +111,24 @@ class Incident:
     cause: str | None = None
     cause_text: str = ""
     timeline: list[tuple[int, str]] = field(default_factory=list)
+    #: Every site that was cut off can be reached again, though some link may still be down.
+    back: bool = False
+    cut_us: int | None = None  # when something was first cut off
+    left: tuple[str, ...] = ()  # what was still down at recovery; it has its own incident now
 
     @property
     def down(self) -> bool:
         """Equipment that stays off after its site is back does not hold an incident open."""
 
-        return any(m.down and m.backbone for m in self.members.values())
+        return not self.back and any(m.down and m.backbone for m in self.members.values())
+
+    @property
+    def began_us(self) -> int:
+        """When what it is called began. A link may have failed hours before its site was lost."""
+
+        if self.cut_us is not None and self.cut_us - self.first_us > 5 * MINUTE:
+            return self.cut_us
+        return self.first_us
 
     @property
     def cut(self) -> frozenset[str]:
@@ -354,6 +366,7 @@ class Engine:
 
     def _changed(self, incident: Incident, now_us: int, *, judge: bool = True) -> list[Effect]:
         incident.changed_us = now_us
+        incident.back = self._reconnected(incident)
         effects: list[Effect] = []
         if incident.down:
             if judge:  # parts coming back one by one say nothing new about what failed
@@ -375,6 +388,32 @@ class Engine:
         if incident.down and grown and not incident.flapping:
             effects.append(Effect("reply", incident.id, f"now also {', '.join(sorted(grown))}"))
         return effects
+
+    def _reconnected(self, incident: Incident) -> bool:
+        """An outage is over when nothing is cut off, even if a spare link stays down."""
+
+        if not incident.cut or incident.origin_kind in ("internet", "view"):
+            return False
+        if not any(not m.down for m in incident.members.values()):
+            return False
+        return not incident.cut & self.sites.cut_off(self._failed(), self._dark(incident))
+
+    def _hand_over(self, incident: Incident, now_us: int) -> None:
+        """What is still down after an outage becomes an incident of its own."""
+
+        rest = {k: m for k, m in incident.members.items() if m.down and m.backbone}
+        if not incident.back or not rest:
+            return
+        for item in rest:
+            del incident.members[item]
+        other = Incident(
+            f"INC-{self.next_number:04d}", min(m.down_us for m in rest.values()), now_us, now_us
+        )
+        self.next_number += 1
+        other.members = rest
+        other.timeline.append((now_us, f"still down after {incident.id}"))
+        self.incidents.append(other)
+        self._judge(other)
 
     def _judge(self, incident: Incident) -> None:
         """Name the failed part nearest to what still works; everything past it is behind it."""
@@ -399,6 +438,10 @@ class Engine:
         elif cut < incident.cut:
             return  # nor is part of it failing again
         incident.severity = "outage" if cut else "degraded"
+        if not cut:
+            incident.cut_us = None
+        elif incident.cut_us is None:
+            incident.cut_us = max(m.down_us for m in failed)
         if cut:
             total = len(self.sites.cut_off(self.sites.links))
             near = self.sites.neighbours(self.sites.home)
@@ -523,6 +566,7 @@ class Engine:
         brief = incident.announced_us is None
         incident.state = GATHERING if brief else OPEN
         incident.recovered_us = incident.close_us = incident.closed_us = None
+        incident.left = ()
         incident.reopens.append(now_us)
         recent = [t for t in incident.reopens if now_us - t <= self.rules.flap_window_us]
         if len(recent) >= self.rules.flap_count and not incident.flapping:
@@ -590,15 +634,21 @@ class Engine:
             incident.read_us = None
             return self._read(incident, "changed")
         if incident.state == SETTLING:
+            # Not sooner: failing again within this time belongs to the same incident, whole.
+            self._hand_over(incident, now_us)
             incident.state, incident.closed_us, incident.close_us = CLOSED, now_us, None
             return [*self._read(incident, "final", last=True), Effect("update", incident.id, "end")]
         if incident.state == RECOVERING:
+            incident.left = tuple(
+                sorted(k for k, m in incident.members.items() if m.down and m.backbone)
+            )
             ups = [s.up_us for m in incident.members.values() for s in m.sensors.values()]
             incident.recovered_us = max(u for u in ups if u is not None)
             incident.state, incident.close_us = SETTLING, now_us + rules.settle_us
             incident.flapping, incident.remind_us = False, None
             return [Effect("reply", incident.id, "recovered")]
         if incident.state == GATHERING and incident.healthy_us is not None:
+            self._hand_over(incident, now_us)
             incident.state, incident.closed_us = BLIP, now_us
             incident.recovered_us = incident.healthy_us
             return []

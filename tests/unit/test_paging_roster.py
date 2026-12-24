@@ -83,6 +83,28 @@ def test_unique_name_resolves_by_roster_type() -> None:
     assert resolved == Resolved(people=["101"], groups=["201"])
 
 
+@pytest.mark.parametrize("name", ["towers on-call", "Towers_On  Call", "towers on\u2011call"])
+def test_hyphens_and_spacing_do_not_matter(name: str) -> None:
+    assert resolve([name], ROSTER) == Resolved(people=["103"], groups=[])
+    assert [e.id for e in search(ROSTER, name)] == ["103"]
+    hyphenated = [RosterEntry(type="group", id="9", name="Power On-Call")]
+    assert resolve(["power on call"], hyphenated) == Resolved(people=[], groups=["9"])
+
+
+def test_names_that_differ_only_by_a_hyphen_are_ambiguous() -> None:
+    twins = [RosterEntry("group", "1", "On-Call"), RosterEntry("group", "2", "On Call")]
+    with pytest.raises(ResolutionError) as err:
+        resolve(["on-call"], twins)
+    assert err.value.kind == "ambiguous"
+
+
+def test_punctuation_alone_matches_nobody() -> None:
+    with pytest.raises(ResolutionError) as err:
+        resolve(["-"], [ROSTER[0]])
+    assert err.value.kind == "unknown"
+    assert search(ROSTER, "-") == []
+
+
 def test_ambiguous_name_refuses_listing_candidates() -> None:
     with pytest.raises(ResolutionError) as excinfo:
         resolve(["dust"], ROSTER)

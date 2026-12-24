@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from obi.core.latest_model import DEFAULT_MODEL, active_model
 from obi.core.models import DiscoveryScope
 
 # 121: config is the one place that knows about BOTH [radio] and [meshtastic], so the
@@ -447,6 +448,21 @@ def default_incidents_db_path() -> Path:
     return Path(base) / "obi" / "incidents.db"
 
 
+def default_memory_db_path() -> Path:
+    """``$XDG_STATE_HOME/obi/memory.db`` (``~/.local/state`` default), feature 149."""
+
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(Path.home(), ".local", "state")
+    return Path(base) / "obi" / "memory.db"
+
+
+@dataclass
+class MemorySettings:
+    """What the operator tells obi to remember (feature 149), from ``[memory]``. On by default."""
+
+    enabled: bool = True
+    db_path: Path = field(default_factory=default_memory_db_path)
+
+
 @dataclass
 class IncidentsSettings:
     """The incident service (feature 145), from ``[incidents]``. Absent ⇒ off.
@@ -462,6 +478,8 @@ class IncidentsSettings:
     ssh_user: str = ""
     db_path: Path = field(default_factory=default_incidents_db_path)
     extra_links: tuple[tuple[str, str], ...] = ()
+    #: Who gets the messages (stage "alongside"). Empty: the watcher's recipient.
+    slack_user: str = ""
 
 
 @dataclass
@@ -638,7 +656,7 @@ class WatchSettings:
     retention_days: int = 30
     watch_dir: Path = field(default_factory=default_watch_dir)
     model: str | None = None  # None ⇒ reuse [chat].model
-    max_tokens: int = 2048
+    max_tokens: int = 16_000  # 147: a ceiling, not a cost; busy windows did not fit in 2048
     # Alert-once dedup: suppress a finding already open for the same device/severity; it re-alerts
     # after dedup_ttl_hours of not recurring. Set dedup=false to report every cycle.
     dedup: bool = True
@@ -970,8 +988,9 @@ class RadioSettings:
     the PTT line is never asserted — ``shadow_tx`` additionally DMs drafted replies to Slack
     while still never keying. ``lead_ms`` is deliberately 300 ms, not the 1 s human
     guideline: obi's audio starts deterministically after key-up. ``model=None`` inherits
-    ``[chat].model`` (the watch pattern); ``max_tokens`` is small because on-air answers are
-    at most two short sentences. ``retention_days=0`` keeps everything for the season.
+    ``[chat].model`` (the watch pattern); the persona keeps on-air answers to two short
+    sentences, and ``max_tokens`` mostly leaves room for thinking.
+    ``retention_days=0`` keeps everything for the season.
     """
 
     audio_name: str = "USB PnP Sound Device"
@@ -1072,7 +1091,7 @@ class RadioSettings:
     tts_voice: str | None = None
     tts_rate: int | None = None
     model: str | None = None
-    max_tokens: int = 600
+    max_tokens: int = 4096
     live_calls: int = 3
     slack_user: str | None = None
     # Per-call Slack DMs (dropped/garbled/abandoned/failed exchanges). Off ⇒ only the
@@ -1161,8 +1180,10 @@ class ChatSettings:
     """
 
     api_key: Secret | None = None
-    model: str = "claude-sonnet-5"
-    max_tokens: int = 2048  # 144: a multi-source account does not fit in 1024
+    model: str = DEFAULT_MODEL
+    #: 153: no ``model`` in the config, so the newest Sonnet that passed obi's trial is used.
+    follow_latest: bool = False
+    max_tokens: int = 16_000  # 151: a ceiling, not a cost; thinking counts toward it
     # feature 008: optional operator-provided network-context document. Its free-form content is
     # injected into the chat system prompt as interpretation-only background (chat/context.py).
     # A path, not a secret; absent ⇒ chat is unchanged. Validity is decided at load time, so a
@@ -1781,6 +1802,7 @@ class Config:
     meshtastic: MeshtasticSettings | None = None
     # feature 135: absent section ⇒ empty declaration (nothing in maintenance).
     maintenance: MaintenanceSettings = field(default_factory=MaintenanceSettings)
+    memory: MemorySettings = field(default_factory=MemorySettings)
     # feature 145: event-driven incidents; None ⇒ off
     incidents: IncidentsSettings | None = None
 
@@ -2092,8 +2114,9 @@ def load_config(path: Path) -> Config:
     chat_data = data.get("chat", {})
     chat = ChatSettings(
         api_key=Secret(str(chat_data["api_key"])) if chat_data.get("api_key") else None,
-        model=str(chat_data.get("model", "claude-sonnet-5")),
-        max_tokens=int(chat_data.get("max_tokens", 2048)),
+        model=str(chat_data["model"]) if chat_data.get("model") else active_model(),
+        follow_latest=not chat_data.get("model"),
+        max_tokens=int(chat_data.get("max_tokens", 16_000)),
         context_file=(
             Path(str(chat_data["context_file"])).expanduser()
             if chat_data.get("context_file")
@@ -2213,6 +2236,8 @@ def load_config(path: Path) -> Config:
         raise ConfigError("[incidents] needs both [logs] and [dash]")
     if incidents is not None and not (incidents.home_site or (dash and dash.ping_router)):
         raise ConfigError("[incidents] needs home_site (or [dash] ping_router)")
+    if incidents is not None and incidents.stage != "silent" and slack is None:
+        raise ConfigError(f'[incidents] stage "{incidents.stage}" sends messages: it needs [slack]')
 
     paging = _parse_paging(data.get("paging"))
 
@@ -2288,6 +2313,7 @@ def load_config(path: Path) -> Config:
         meshtastic=meshtastic,
         maintenance=maintenance,
         incidents=incidents,
+        memory=_parse_memory(data.get("memory")),
     )
 
 
@@ -2608,7 +2634,7 @@ def _parse_watch(watch_data: object) -> WatchSettings:
         retention_days=int(watch_data.get("retention_days", 30)),
         watch_dir=Path(str(watch_dir_raw)).expanduser() if watch_dir_raw else default_watch_dir(),
         model=str(model_raw) if model_raw else None,
-        max_tokens=int(watch_data.get("max_tokens", 2048)),
+        max_tokens=int(watch_data.get("max_tokens", 16_000)),
         dedup=bool(watch_data.get("dedup", True)),
         dedup_ttl_hours=int(watch_data.get("dedup_ttl_hours", 6)),
         routeros_only=bool(watch_data.get("routeros_only", True)),
@@ -3088,7 +3114,7 @@ def _parse_radio(radio_data: object) -> RadioSettings | None:
         tts_voice=str(tts_voice_raw) if tts_voice_raw else None,
         tts_rate=tts_rate,
         model=str(model_raw) if model_raw else None,
-        max_tokens=_positive_int("max_tokens", 600),
+        max_tokens=_positive_int("max_tokens", 4096),
         live_calls=_non_negative_int("live_calls", 3),
         slack_user=str(slack_user_raw) if slack_user_raw else None,
         db_path=Path(str(db_raw)).expanduser() if db_raw else default_radio_db_path(),
@@ -3292,6 +3318,20 @@ def _parse_stores(stores_data: object) -> StoresSettings | None:
 _SSH_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
 
 
+def _parse_memory(raw: object) -> MemorySettings:
+    """Parse the optional ``[memory]`` section (feature 149)."""
+
+    if raw is None:
+        return MemorySettings()
+    if not isinstance(raw, dict) or not isinstance(raw.get("enabled", True), bool):
+        raise ConfigError("[memory] is a table; enabled is true or false")
+    db_raw = raw.get("db_path")
+    return MemorySettings(
+        enabled=raw.get("enabled", True),
+        db_path=Path(str(db_raw)).expanduser() if db_raw else default_memory_db_path(),
+    )
+
+
 def _parse_incidents(raw: object) -> IncidentsSettings | None:
     """Parse the optional ``[incidents]`` section (feature 145); ``None`` if absent."""
 
@@ -3300,8 +3340,8 @@ def _parse_incidents(raw: object) -> IncidentsSettings | None:
     if not isinstance(raw, dict):
         raise ConfigError("[incidents] must be a table")
     stage = str(raw.get("stage", "silent"))
-    if stage != "silent":
-        raise ConfigError(f"[incidents] stage {stage!r} is not available yet; use \"silent\"")
+    if stage not in ("silent", "alongside"):
+        raise ConfigError(f'[incidents] stage {stage!r} is not one of "silent", "alongside"')
     collectors = raw.get("live_collectors", [])
     if not isinstance(collectors, list):
         raise ConfigError("[incidents] live_collectors must be a list of host names")
@@ -3326,6 +3366,7 @@ def _parse_incidents(raw: object) -> IncidentsSettings | None:
         ssh_user=user,
         db_path=Path(str(db_raw)).expanduser() if db_raw else default_incidents_db_path(),
         extra_links=tuple(links),
+        slack_user=str(raw.get("slack_user", "")).strip(),
     )
 
 

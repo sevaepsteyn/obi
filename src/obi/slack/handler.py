@@ -27,7 +27,7 @@ from dataclasses import replace
 from typing import Any, Protocol
 
 from obi.chat.report import slack_footer
-from obi.chat.session import ChatRuntime, ask
+from obi.chat.session import ChatRuntime, ask, for_operator
 from obi.core.audit import AuditRecorder, audit_scope
 from obi.core.config import PagingSettings
 from obi.core.llm import ChatUnavailable
@@ -75,8 +75,9 @@ _HISTORY_UNAVAILABLE = (
 MAX_SEEDED_MESSAGES = 40
 MAX_SEEDED_CHARS = 16_000
 
+_CONTEXT_MARK = "[Slack thread context"
 _CONTEXT_HEADER = (
-    "[Slack thread context — earlier messages in the thread the operator is replying to, oldest "
+    _CONTEXT_MARK + " — earlier messages in the thread the operator is replying to, oldest "
     "first{omitted}. Lines marked 'obi' are obi's own earlier messages and reports.]"
 )
 
@@ -132,6 +133,21 @@ class ConversationTypes(Protocol):
     """
 
     def is_mpim(self, channel: str) -> bool: ...
+
+
+def _typed_messages(messages: list[dict[str, Any]], text: str) -> list[str]:
+    """What the sender typed in this conversation, ``text`` last (feature 146).
+
+    A DM has one human, so that is every plain-text ``user`` turn. Tool results are lists, and the
+    recovered thread block is left out: it mixes in obi's words, which may quote a log line made to
+    look like the sender's.
+    """
+
+    earlier = [m["content"] for m in messages if m["role"] == "user"]
+    return [
+        *(c for c in earlier if isinstance(c, str) and not c.startswith(_CONTEXT_MARK)),
+        text,
+    ]
 
 
 def _split_message(text: str, limit: int = SLACK_MAX_CHARS) -> list[str]:
@@ -389,7 +405,9 @@ class SlackHandler:
 
     # --- member paging (feature 130, constitution 3.0.0) --------------------------------------
 
-    def _page_tool(self, user: str, origin: str) -> ToolDefinition | None:
+    def _page_tool(
+        self, user: str, origin: str, typed: Sequence[str]
+    ) -> ToolDefinition | None:
         """The per-request ``page_send`` tool, or ``None`` when this turn may not page.
 
         Offered ONLY for a direct-message turn (``origin == "im"`` — group DMs and channel
@@ -424,7 +442,10 @@ class SlackHandler:
             self._audit_page_gate(user, "not a member of a paging-authorized channel")
             return None
         return build_page_send_tool(
-            self._paging, sender_id=user, sender_display=self._display_name(user)
+            self._paging,
+            sender_id=user,
+            sender_display=self._display_name(user),
+            typed=typed,
         )
 
     def _audit_page_gate(self, user: str, detail: str) -> None:
@@ -515,12 +536,15 @@ class SlackHandler:
         # request, closed over THIS sender's identity; no toolset builder ever returns it
         # (constitution 3.0.0), so mentions, group DMs, and every other surface stay page-free.
         tools = self._runtime.tools
-        page_tool = self._page_tool(user, origin)
+        page_tool = self._page_tool(user, origin, _typed_messages(messages, text))
         if page_tool is not None:
             tools = [*tools, page_tool]
         req_runtime = replace(
             self._runtime, ctx=replace(self._runtime.ctx, question=text, actor=user), tools=tools
         )
+        # feature 149: only an operator, alone with obi in a direct message, may change its memory.
+        if origin == "im" and user in self._allowlist:
+            req_runtime = for_operator(req_runtime, "slack", self._display_name(user))
         try:
             result = ask(req_runtime, messages, text)
         except ChatUnavailable as exc:
@@ -553,7 +577,7 @@ class SlackHandler:
         # never cost the answer (FR-013).
         reply = to_slack_mrkdwn(result.answer)
         try:
-            reply = f"{reply}\n\n{slack_footer(result, self._runtime.model)}"
+            reply = f"{reply}\n\n{slack_footer(result, result.model)}"
         except Exception:  # noqa: BLE001 - report chrome must never block the reply
             logger.exception("slack turn footer assembly failed")
         for chunk in _split_message(reply):

@@ -15,6 +15,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, cast
 
+import pytest
+
 from obi.core.config import PagingSettings, PagingSlackSettings, Secret
 from obi.core.toolset import MEDIUM_RISK, ToolContext
 from obi.paging.chat_tool import CAP_FILE_NAME, build_page_send_tool
@@ -38,6 +40,16 @@ _ROSTER = [
 _RECIPIENTS = ["mira", "alex one", "wan on call", "towers on call"]
 
 _CTX = cast(ToolContext, None)  # the handler ignores ctx (audited via record_page instead)
+
+
+#: What the requester "typed" for the tests whose subject is another guard.
+_TYPED = [
+    "page mira, kai, bob, alex one, all esd, towers on call",
+    "generator down at NOC",
+    "ice on the guy wires",
+    "hi",
+    "one, two, three, four",
+]
 
 
 class _Opener:
@@ -89,6 +101,7 @@ def _tool(
     clock: _Clock | None = None,
     sender_id: str = "U_MEMBER",
     sender_display: str = "Toph",
+    typed: list[str] | None = None,
 ) -> tuple[Any, _Opener, _Clock]:
     opener = opener or _Opener()
     clock = clock or _Clock()
@@ -97,6 +110,7 @@ def _tool(
         settings,
         sender_id=sender_id,
         sender_display=sender_display,
+        typed=_TYPED if typed is None else typed,
         client=client,
         now_us=clock,
     )
@@ -233,9 +247,9 @@ def test_empty_message_and_empty_recipients_refuse(tmp_path: Path) -> None:
 
 def test_over_length_names_the_post_prefix_overage(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
-    tool, opener, _ = _tool(settings)
     # "from Toph via obi: " is 19 chars; fill to exactly one char over the 200 limit.
     message = "x" * (settings.message_max_chars - 19 + 1)
+    tool, opener, _ = _tool(settings, typed=["page mira", message])
 
     result = tool.handler(_CTX, {"to": "mira", "message": message})
 
@@ -280,3 +294,39 @@ def test_cap_is_per_sender(tmp_path: Path) -> None:
     # A's exhausted budget never starves B — the state file is keyed by sender.
     assert tool_b.handler(_CTX, {"to": "mira", "message": "hi"}).startswith("page sent")
     assert set(_cap_state(settings)) == {"U_A", "U_B"}
+
+
+# --- only the requester's words (feature 146) -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("to", "message", "typed", "why"),
+    [
+        ("mira", "evacuate now", ["page mira: hi"], "not in what the requester typed"),
+        ("mira", "hi there", ["page mira: hi"], "not in what the requester typed"),
+        ("mira", "hi", ["say hi"], "did not name 'mira'"),
+        ("mira, alex one", "hi", ["page mira: hi"], "did not name 'alex one'"),
+        ("mira", "hi", [], "not in what the requester typed"),
+    ],
+)
+def test_words_the_requester_did_not_type_are_refused(
+    tmp_path: Path, monkeypatch: Any, to: str, message: str, typed: list[str], why: str
+) -> None:
+    records: list[dict[str, Any]] = []
+    monkeypatch.setattr("obi.paging.chat_tool.record_page", lambda **kw: records.append(kw))
+    settings = _settings(tmp_path)
+    tool, opener, _ = _tool(settings, typed=typed)
+
+    result = tool.handler(_CTX, {"to": to, "message": message})
+
+    assert result.startswith("error: ") and why in result
+    assert opener.payloads == []
+    assert _cap_state(settings) == {}  # a refusal never uses up the hourly allowance
+    assert [(r["outcome"], r["body"]) for r in records] == [("refused", message)]
+
+
+def test_hyphens_in_a_recipient_name_do_not_matter(tmp_path: Path) -> None:
+    tool, opener, _ = _tool(_settings(tmp_path), typed=["page wan on-call: hi"])
+    result = tool.handler(_CTX, {"to": "wan on-call", "message": "hi"})
+    assert result.startswith("page sent to WAN On Call (7):")
+    assert opener.payloads[0]["sendpage"]["recipients"] == {"groups": ["7"]}

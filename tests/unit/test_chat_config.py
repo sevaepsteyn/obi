@@ -41,8 +41,8 @@ def test_chat_settings_defaults_without_section(tmp_path: Path) -> None:
     config = load_config(_write(tmp_path, ""))
 
     assert config.chat.api_key is None
-    assert config.chat.model == "claude-sonnet-5"
-    assert config.chat.max_tokens == 2048
+    assert config.chat.model == "claude-sonnet-5-6"
+    assert config.chat.max_tokens == 16_000
     assert config.chat.context_file is None
 
 

@@ -17,6 +17,10 @@ arguments), and the transport is the one :class:`PagingClient` path. A per-sende
 sliding-hour cap (``[paging.slack] max_pages_per_hour``) bounds a runaway conversation;
 suppression is audited, never queued. Handlers never raise — every outcome is a returned
 string, error rows starting with ``error`` per the toolset convention.
+
+Feature 146: "verbatim" is checked, not trusted. The model also reads log lines and device names,
+which outsiders can write, so a page whose text or recipients the requester did not type in this
+conversation is refused before the roster is even read.
 """
 
 from __future__ import annotations
@@ -24,13 +28,14 @@ from __future__ import annotations
 import contextlib
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from obi.core.toolset import MEDIUM_RISK, ToolContext, ToolDefinition
 from obi.paging.client import PagingClient, record_page
 from obi.paging.roster import ResolutionError, RosterEntry, load_roster, resolve, split_tokens
+from obi.paging.verbatim import names_typed, quoted_from
 
 if TYPE_CHECKING:
     from obi.core.config import PagingSettings
@@ -49,7 +54,8 @@ PAGE_TOOL_NAME = "page_send"
 _DESCRIPTION = (
     "Send a page ON THE REQUESTER'S EXPLICIT ASK ONLY. Pass the recipient "
     "name(s) exactly as the requester gave them and the message exactly as the requester "
-    "wrote it — never invent, expand, or rephrase either. If the requester did not clearly "
+    "wrote it — never invent, expand, or rephrase either; a page whose words the requester did "
+    "not type is refused. If the requester did not clearly "
     "ask to page someone, do not call this tool. The operator maintains a pageable-recipient "
     "allowlist that you CANNOT see: never guess or claim who is or isn't pageable — always "
     "call this tool with the requested recipient and relay its answer. It refuses with "
@@ -126,10 +132,14 @@ def build_page_send_tool(
     *,
     sender_id: str,
     sender_display: str,
+    typed: Sequence[str],
     client: PagingClient | None = None,
     now_us: Callable[[], int] | None = None,
 ) -> ToolDefinition:
     """The per-request ``page_send`` tool, closed over the SENDER's identity.
+
+    ``typed`` is what THIS sender typed in this conversation, and nothing else: no tool output, no
+    obi reply, no recovered transcript. Empty refuses every page (feature 146).
 
     ``settings.slack`` must be present (the handler's gate guarantees it). ``client`` and
     ``now_us`` are test seams; production uses the real transport and clock.
@@ -157,6 +167,21 @@ def build_page_send_tool(
             return _refuse([], message, "a page needs at least one recipient")
         if not message:
             return _refuse([], "", "a page needs message text")
+        if not quoted_from(message, typed):
+            return _refuse(
+                [],
+                message,
+                "that text is not in what the requester typed, so it was not sent. Use their exact "
+                "words from one message; if they have not written the text, ask them to type it",
+            )
+        for token in split_tokens(to):
+            if not names_typed(token, typed):
+                return _refuse(
+                    [],
+                    message,
+                    f"the requester did not name {token!r} in this conversation, so nothing was "
+                    "sent. Use the recipient as they typed it, or ask them who to page",
+                )
 
         roster = load_roster(settings.roster_path)
         try:

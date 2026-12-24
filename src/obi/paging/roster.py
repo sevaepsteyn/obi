@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import csv
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -93,6 +94,17 @@ def save_roster(path: Path, entries: list[RosterEntry]) -> None:
     os.replace(tmp, path)
 
 
+def _plain(text: str) -> str:
+    """A name for comparison: case, hyphens, underscores and spacing do not matter, so
+    "wan on-call" finds "WAN On Call"."""
+
+    return " ".join(re.sub(r"[-_\u2010-\u2015]", " ", text).lower().split())
+
+
+def _matches(needle: str, entry: RosterEntry) -> bool:
+    return needle in _plain(entry.name) or needle in _plain(entry.fullname)
+
+
 def search(
     entries: list[RosterEntry],
     query: str = "",
@@ -107,11 +119,9 @@ def search(
         rows = [e for e in rows if e.type == "person"]
     if groups_only:
         rows = [e for e in rows if e.type == "group"]
-    q = query.strip().lower()
-    if q:
-        rows = [
-            e for e in rows if q in e.name.lower() or q in e.fullname.lower() or q == e.id
-        ]
+    if query.strip():
+        q = _plain(query)
+        rows = [e for e in rows if q and (_matches(q, e) or q == e.id)]
     return rows
 
 
@@ -140,10 +150,8 @@ def resolve(
                 kind="no-roster",
             )
         pool = [e for e in roster if force_type is None or e.type == force_type]
-        needle = token.lower()
-        matches = [
-            e for e in pool if needle in e.name.lower() or needle in e.fullname.lower()
-        ]
+        needle = _plain(token)  # "-" alone leaves nothing, which must match nobody
+        matches = [e for e in pool if needle and _matches(needle, e)]
         if not matches:
             raise ResolutionError(f"no recipient matches {token!r}", kind="unknown")
         if len(matches) > 1:

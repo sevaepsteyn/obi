@@ -62,8 +62,8 @@ def describe(incident: Incident, tz: tzinfo) -> str:
     """One incident on one line."""
 
     end = incident.recovered_us
-    took = f" ({(end - incident.first_us) / 60e6:.0f} min)" if end else ""
-    text = f"{incident.id}  {_when(incident.first_us, tz)} to {_when(end, tz)}{took}  "
+    took = f" ({(end - incident.began_us) / 60e6:.0f} min)" if end else ""
+    text = f"{incident.id}  {_when(incident.began_us, tz)} to {_when(end, tz)}{took}  "
     text += describe_origin(incident)
     if incident.behind:
         text += f"; behind it: {', '.join(incident.behind)}"
@@ -91,8 +91,11 @@ def describe_fully(
     if len(timeline) > lines:
         out.append(f"  … and {len(timeline) - lines} more")
     if effects:
-        out += ["", "Would have done (silent):" if effects[0][3] == "silent" else "Did:"]
-        out += [f"  {_when(at, tz)}  {kind}: {reason}" for at, kind, reason, _ in effects[:lines]]
+        silent = all(state == "silent" for *_, state in effects)
+        out += ["", "Would have done (silent):" if silent else "Messages:"]
+        for at, kind, reason, state in effects[:lines]:
+            note = "" if silent else f" ({'sent' if state == 'done' else state})"
+            out.append(f"  {_when(at, tz)}  {kind}: {reason}{note}")
     return "\n".join(out)
 
 

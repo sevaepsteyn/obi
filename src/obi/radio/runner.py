@@ -2118,6 +2118,7 @@ def build_composer(config: Config, *, recorder: AuditRecorder | None) -> Compose
         runtime,
         system=runtime.system + addendum,
         model=radio.model or runtime.model,
+        follow_latest=runtime.follow_latest and not radio.model,
         max_tokens=radio.max_tokens,
     )
 

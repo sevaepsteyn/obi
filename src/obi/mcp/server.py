@@ -41,6 +41,7 @@ from mcp.types import (
 
 from obi.core.audit import audit_scope, recorder_from_config
 from obi.core.config import Config
+from obi.core.memory import facts_block, from_config
 from obi.core.toolset import build_dispatch, build_operator_tools
 
 SERVER_NAME = "obi"
@@ -141,7 +142,8 @@ def create_server(config: Config) -> Server[Any]:
     return Server(
         name=SERVER_NAME,
         version=_version(),
-        instructions=build_instructions(config),
+        # feature 149: read once, when the client starts the server; it can only be read here
+        instructions=build_instructions(config) + facts_block(from_config(config)),
         on_list_tools=on_list_tools,
         on_call_tool=on_call_tool,
     )

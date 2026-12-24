@@ -428,3 +428,49 @@ def test_a_relay_dying_while_the_internet_is_down_is_still_found(wired: SiteMap)
     events = [*_internet(wired, 0), *_relay_dies(wired, 30), *_internet(wired, 900, "up")]
     kinds = {(i.origin_kind, i.origin) for i in _announced(replay(events, wired).engine)}
     assert kinds == {("internet", "hub"), ("site", "relay")}
+
+
+def test_a_site_that_is_back_is_not_down_because_one_link_stayed_off(sites: SiteMap) -> None:
+    """2026-12-23: a relay returned without one of its two radios to hub."""
+
+    engine = Engine(sites)
+    for event in _relay_dies(sites):
+        engine.step(event, event.at_us)
+    engine.tick(T0 + 2 * MINUTE)
+    back = [e for e in _relay_returns(sites, 3600) if "relay-70" not in e.text]
+    for event in back:
+        engine.step(event, event.at_us)
+    engine.tick(T0 + HOUR + 10 * MINUTE)
+    assert len(engine.incidents) == 1  # it may yet fail again
+    engine.tick(T0 + HOUR + 30 * MINUTE)
+    outage, rest = engine.incidents
+    assert outage.recovered_us is not None and outage.left == ("hub~relay~70",)
+    assert (rest.origin_kind, rest.severity) == ("link", "degraded")
+    engine.tick(T0 + HOUR + 40 * MINUTE)
+    assert rest.announced_us is not None
+    engine.step(_watch(sites, 7200, "hub-gw", "hub-relay-70", "up"), T0 + 2 * HOUR)
+    for minute in range(5, 40, 5):
+        engine.tick(T0 + 2 * HOUR + minute * MINUTE)
+    assert rest.state == CLOSED and outage.state == CLOSED
+
+
+def test_a_site_still_cut_off_is_not_back(sites: SiteMap) -> None:
+    engine = Engine(sites)
+    for event in _relay_dies(sites):
+        engine.step(event, event.at_us)
+    engine.step(_dash(sites, 120, "relay-gw", "down"), T0 + 2 * MINUTE)
+    engine.tick(T0 + 2 * MINUTE)
+    engine.step(_outage(sites, 3600, "relay-ptp-alpha-60", "cleared after 1h"), T0 + HOUR)
+    engine.tick(T0 + HOUR + 20 * MINUTE)
+    assert engine.incidents[0].state == OPEN and engine.incidents[0].origin == "relay"
+
+
+def test_an_outage_began_when_the_site_was_lost_not_with_the_first_link(sites: SiteMap) -> None:
+    engine = Engine(sites)
+    engine.step(_watch(sites, 0, "hub-gw", "hub-relay-60"), T0)
+    engine.tick(T0 + 6 * MINUTE)
+    (incident,) = engine.incidents
+    assert incident.began_us == T0
+    engine.step(_watch(sites, 540, "hub-gw", "hub-relay-70"), T0 + 9 * MINUTE)
+    engine.tick(T0 + 10 * MINUTE)
+    assert incident.origin == "relay" and incident.began_us == T0 + 9 * MINUTE

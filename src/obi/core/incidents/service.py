@@ -1,4 +1,4 @@
-"""The incident service (feature 145): feed the rules, store the result, send nothing yet.
+"""The incident service (feature 145): feed the rules, store the result, then send (feature 148).
 
 One clock runs through everything. Events move it forward to their own time and timers fire in
 between, so a stretch the service missed (the laptop asleep, the tunnel down) is lived through
@@ -22,13 +22,15 @@ from typing import Any
 from obi.core import logstore
 from obi.core.config import Config, IncidentsSettings
 from obi.core.dash import Board, load_board
+from obi.core.incidents import render
 from obi.core.incidents.engine import MINUTE, SECOND, SETTLING, Effect, Engine
 from obi.core.incidents.events import CAUSE, UP, Event, classify
 from obi.core.incidents.feed import LiveTail, Row, board_events, parse_live
 from obi.core.incidents.history import allowed_by, describe_origin
 from obi.core.incidents.map import SiteMap
 from obi.core.incidents.replay import REPLAY_LOG_ONLY_US
-from obi.core.incidents.store import IncidentStore
+from obi.core.incidents.sender import Messenger, Sender
+from obi.core.incidents.store import IncidentStore, StoreError
 from obi.core.maintenance import Maintenance
 from obi.core.models import AuditOutcome, AuditRecord, _utcnow
 
@@ -41,6 +43,7 @@ AWAY_US = 3 * MINUTE
 CATCH_UP_US = 12 * MINUTE
 STORE_EVERY_US = 10 * SECOND
 EXPLAIN_EVERY_US = MINUTE
+TELL_BLIND_US = 5 * MINUTE
 
 
 @dataclass
@@ -101,12 +104,16 @@ class IncidentService:
         explain: Callable[[], str] = lambda: "obi cannot reach the network",
         tails: list[LiveTail] | None = None,
         audit: Callable[[AuditRecord], None] | None = None,
+        messenger: Messenger | None = None,
     ) -> None:
         self.settings, self.store = settings, store
         self.home, self.tz, self.logs = home, tz, logs
         self._board, self._lines, self._maintenance = board, lines, maintenance
         self._ignore, self._extra = ignore_names, extra_sites
         self._explain, self.tails, self._audit = explain, tails or [], audit
+        self.sender = (
+            Sender(store, messenger, tz=tz, audit=self._sent) if messenger is not None else None
+        )
         self.engine = Engine(SiteMap.build([], home=home))
         self._allowed: Callable[[str, str], bool] = lambda _host, _name: True
         self.status = Status()
@@ -121,6 +128,8 @@ class IncidentService:
     def start(self, now_us: int) -> None:
         store = self.store
         self.engine.incidents, self.status = [], Status()
+        if self.sender is None:
+            store.withdraw("silent")  # the stage went back to silent with messages still waiting
         self.status.names = json.loads(store.get("names") or "[]")
         self._remap([], now_us)
         store.restore(self.engine, now_us)
@@ -295,7 +304,7 @@ class IncidentService:
     ) -> None:
         store, status = self.store, self.status
         with store.transaction():
-            store.save(self.engine, effects, self.settings.stage)
+            store.save(self.engine, effects, self._effect_state())
             store.mark_seen((e.key, now_us) for e in events.values())
             store.put("cursor", str(cursor))
             store.put("clock_us", str(self.clock_us))
@@ -311,6 +320,54 @@ class IncidentService:
         for _, effect in effects:
             if effect.kind in ("post", "reply"):
                 self._record(effect)
+
+    # --- messages (feature 148) --------------------------------------------------------------
+
+    def _effect_state(self) -> str:
+        if self.sender is None:
+            return "silent"
+        return "paused" if self.store.paused else "pending"
+
+    def send(self, now_us: int) -> None:
+        """Send what is due. Recording never waits for this, and never fails because of it."""
+
+        if self.sender is None or self.store.paused:
+            return
+        try:
+            self._tell_blind(now_us)
+            if self.status.mode != WAITING:
+                self.sender.turn(now_us)
+        except Exception as exc:  # noqa: BLE001 — a fault in telling must not stop recording
+            logger.error("incident messages failed", extra={"error": repr(exc)})
+
+    def _tell_blind(self, now_us: int) -> None:
+        assert self.sender is not None
+        periods = self.store.blind_periods(now_us - 24 * 60 * MINUTE, now_us)
+        if not periods:
+            return
+        start, end, reason = periods[-1]
+        if end is None and self.status.mode != BLIND:
+            return  # catching up: the logs may still tell why
+        known = self.store.thread(f"blind:{start}") is not None
+        # Not said when obi itself was away: there was no one to say it, and nothing to warn of.
+        ours = reason.startswith("obi ") and not reason.startswith("obi cannot reach")
+        if known or (end is None and not ours and now_us - start >= TELL_BLIND_US):
+            text = render.blind_notice(start, end, reason, self.tz)
+            self.sender.notice(start, text, now_us)
+
+    def _sent(self, action: str, target: str, text: str, error: str | None) -> None:
+        if self._audit is not None:
+            self._audit(
+                AuditRecord(
+                    timestamp=_utcnow(),
+                    action=action,
+                    target=target,
+                    reason="incident message to the operator",
+                    outcome=AuditOutcome.ERROR if error else AuditOutcome.OK,
+                    params={"text": text} if text else {},
+                    detail=error,
+                )
+            )
 
     def _settle_blind(self, events: dict[str, Event], resumed_us: int) -> None:
         """Back again: a restart logged by a home router tells lost power from lost internet."""
@@ -348,6 +405,8 @@ class IncidentService:
         return {
             "mode": self.status.mode,
             "stage": self.settings.stage,
+            "paused": self.store.paused,
+            "waiting_since": self.store.waiting_since(),
             "open": sum(s in ("open", "recovering", SETTLING) for s in states),
             "sites": len(self.engine.sites.sites),
             "links": len(self.engine.sites.links),
@@ -411,6 +470,23 @@ def incidents_db(config: Config) -> Path:
     return (settings.db_path if settings else default_incidents_db_path()).expanduser()
 
 
+def read_status(config: Config) -> dict[str, Any] | None:
+    """What the running service last said of itself; ``None`` when there is nothing to read."""
+
+    path = incidents_db(config)
+    if not path.exists():
+        return None
+    try:
+        store = IncidentStore(path, readonly=True)
+        try:
+            raw = store.get("status")
+        finally:
+            store.close()
+        return dict(json.loads(raw)) if raw else None
+    except (StoreError, ValueError):
+        return None
+
+
 def build(config: Config, config_path: Path) -> IncidentService:
     from obi.core.audit import AuditTrail
     from obi.core.maintenance import read_settings
@@ -425,6 +501,11 @@ def build(config: Config, config_path: Path) -> IncidentService:
     home = home_site(config)
     trail = AuditTrail(config.audit_path)
     last = {"settings": config.maintenance}
+    messenger: Messenger | None = None
+    if settings.stage != "silent":
+        from obi.slack.incidents import SlackIncidents
+
+        messenger = SlackIncidents.from_config(config)
 
     def maintenance() -> Maintenance:
         # Re-read, so entering or leaving maintenance needs no restart; keep the last good one.
@@ -447,6 +528,7 @@ def build(config: Config, config_path: Path) -> IncidentService:
         explain=lambda: explain_blind(config, home),
         tails=tails,
         audit=trail.record,
+        messenger=messenger,
     )
 
 
@@ -472,6 +554,7 @@ def run(
                 service.cycle(int(clock() * 1e6))
                 failures = 0
                 beat()
+                service.send(int(clock() * 1e6))
                 if clock() - reported > 30:
                     reported = clock()
                     service.store.put("status", json.dumps(service.snapshot()))
