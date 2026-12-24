@@ -41,6 +41,7 @@ def test_radio_toolset_is_the_registry_minus_exclusions() -> None:
     assert set(RADIO_OPERATOR_TOOL_NAMES) == {tool.name for tool in build_operator_tools()} - {
         "audit_query",
         "radio_call",
+        "read_me_first",  # feature 154: MCP only; the radio has the notes in its prompt
         # status_history (feature 144): an account of an outage does not fit one spoken breath,
         # and the radio already has dash_status for the present.
         "status_history",

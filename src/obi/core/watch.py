@@ -15,6 +15,7 @@ module never requires the cloud.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -791,6 +792,7 @@ def _judge(
     from obi.core.drivers.victoria import VictoriaMetricsSource
     from obi.core.memory import facts_block
     from obi.core.memory import from_config as memory_from_config
+    from obi.core.netcontext import load_context
     from obi.core.prompt import watch_system_prompt
     from obi.core.toolset import (
         BUDGETED_LIVE_TOOL_NAMES,
@@ -845,7 +847,13 @@ def _judge(
     model = config.watch.model or config.chat.model
     max_tokens = config.watch.max_tokens
     # feature 149: what the operator told obi may explain a finding; it can never remove one.
-    system = watch_system_prompt() + facts_block(memory_from_config(config))
+    # feature 154: the operator's network file, read each run; a missing one is only logged.
+    network = load_context(config.chat)
+    if network.warning:
+        logging.getLogger("obi").warning(
+            "network file not loaded", extra={"detail": network.warning}
+        )
+    system = watch_system_prompt(network.text) + facts_block(memory_from_config(config))
     messages: list[dict[str, Any]] = [{"role": "user", "content": _render_window(entries)}]
 
     tokens_in = tokens_out = calls = 0

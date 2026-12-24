@@ -577,7 +577,8 @@ class SlackHandler:
         # never cost the answer (FR-013).
         reply = to_slack_mrkdwn(result.answer)
         try:
-            reply = f"{reply}\n\n{slack_footer(result, result.model)}"
+            if result.usage.model_calls:  # a settled "yes" (feature 152) used no model
+                reply = f"{reply}\n\n{slack_footer(result, result.model)}"
         except Exception:  # noqa: BLE001 - report chrome must never block the reply
             logger.exception("slack turn footer assembly failed")
         for chunk in _split_message(reply):

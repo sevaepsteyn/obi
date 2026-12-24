@@ -33,6 +33,7 @@ from obi.core.latest_model import active_model
 from obi.core.llm import AnthropicLLMClient, AuditedLLMClient, ChatUnavailable, LLMClient
 from obi.core.memory import Memory, prompt_block, turn_tools
 from obi.core.memory import from_config as memory_from_config
+from obi.core.memorysuggest import answer_to, offer_tool, waiting_offers
 from obi.core.prompt import system_prompt
 from obi.core.toolset import (
     ConfigBackupSource,
@@ -241,10 +242,16 @@ def ask(
         summary=_first_line(question),
         payload={"direction": "in", "content": question, "peer": runtime.ctx.actor},
     )
+    # feature 152: a yes or no to a suggestion is settled by code, without the model.
+    settled = answer_to(runtime.memory, question, messages[:-1])
+    if settled is not None:
+        messages.append({"role": "assistant", "content": [{"type": "text", "text": settled}]})
+        return _answered(runtime, ConversationResult(answer=settled))
     # feature 149: the facts are read each turn, so a change is known everywhere at once. The tools
     # that change them exist only in a turn whose own message asks for it, never in a builder.
     extra, changes = turn_tools(runtime.memory, question, messages)
-    tools = [*runtime.tools, *extra]
+    offers, offered = ([], []) if extra else offer_tool(runtime.memory, question)
+    tools = [*runtime.tools, *extra, *offers]
     model = active_model() if runtime.follow_latest else runtime.model
     try:
         result = run_conversation(
@@ -263,6 +270,14 @@ def ask(
         raise ChatUnavailable(changes.told(str(exc))) from exc  # it was changed all the same
     result.model = model
     result.answer = changes.told(result.answer)
+    if offered:
+        result.answer = f"{result.answer}\n\n{offered[0]}"
+        # Kept in the conversation, so that a "yes" next is known to be about this.
+        messages[-1]["content"].append({"type": "text", "text": offered[0]})
+    return _answered(runtime, result)
+
+
+def _answered(runtime: ChatRuntime, result: ConversationResult) -> ConversationResult:
     record_event(
         "human_message",
         summary=_first_line(result.answer),
@@ -311,6 +326,8 @@ def run_interactive(runtime: ChatRuntime, console: Console, err: Console) -> int
     banner = _TRANSPARENCY + (_CONTEXT_NOTE if runtime.context_loaded else "") + _EXIT_NOTE
     console.print(f"[dim]{banner}[/dim]")
     messages: list[dict[str, Any]] = []
+    for text in waiting_offers(runtime.memory):
+        console.print(text, markup=False)
 
     def _notify(name: str, _input: dict[str, Any]) -> None:
         err.print(f"[dim]· {name}…[/dim]")

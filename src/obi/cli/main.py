@@ -1263,10 +1263,10 @@ def _memory_change(scope: Path | None, change: Callable[[Memory], str]) -> None:
     typer.echo(text)
 
 
-def _memory_number(name: str) -> int:
-    digits = name.strip().upper().removeprefix("M")
+def _memory_number(name: str, letter: str = "M") -> int:
+    digits = name.strip().upper().removeprefix(letter)
     if not digits.isdigit():
-        typer.echo(f"{name!r} is not a memory number like M12", err=True)
+        typer.echo(f"{name!r} is not a number like {letter}12", err=True)
         raise typer.Exit(code=2)
     return int(digits)
 
@@ -1313,6 +1313,79 @@ def memory_list(
             note = " [forgotten]" if fact.ended_us else " [ran out]"
             note = f" [replaced by M{fact.replaced_by}]" if fact.replaced_by else note
         typer.echo(f"{fact.name}  {fact.text}  ({fact.said_by}, {day}{until}){note}")
+
+
+@memory_app.command("suggestions")
+def memory_suggestions(
+    everything: Annotated[bool, typer.Option("--all", help="Also the answered ones.")] = False,
+    preview: Annotated[
+        bool,
+        typer.Option("--preview", help="What recent outages would suggest now; saves nothing."),
+    ] = False,
+    scope: Annotated[Path | None, _MEMORY_SCOPE] = None,
+) -> None:
+    """Show what obi would like to remember and is waiting for your answer about."""
+
+    from obi.core import memorypatterns
+    from obi.core.memorystore import MemoryStore, StoreError
+
+    config, memory = _memory(scope)
+    try:
+        if preview:
+            for one in memorypatterns.look(config, memory):
+                typer.echo(f"{one.text} (until {one.until}); why: {one.why}")
+            return
+        found = memory.waiting()
+        waiting = {s.id for s in found}
+        if everything and memory.path.exists():
+            store = MemoryStore(memory.path)
+            try:
+                found = store.suggestions()
+            finally:
+                store.close()
+    except StoreError as exc:
+        typer.echo(f"memory is unreadable: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if not found:
+        typer.echo("nothing is waiting")
+    for s in found:
+        state = "waiting" if s.id in waiting else {"yes": "saved", "no": "declined"}.get(
+            s.decision or "", "no answer"
+        )  # fmt: skip
+        until = f" (until {s.until})" if s.until else ""
+        typer.echo(f"{s.name}  {s.text}{until}; why: {s.why} [{state}]")
+
+
+@memory_app.command("accept")
+def memory_accept(
+    name: Annotated[str, typer.Argument(help="Its number, such as S4.")],
+    scope: Annotated[Path | None, _MEMORY_SCOPE] = None,
+) -> None:
+    """Save a suggestion with the words shown."""
+
+    number = _memory_number(name, "S")
+
+    def accept(memory: Memory) -> str:
+        fact, _ = memory.accept(number)
+        return f"remembered as {fact.name}: {fact.text}"
+
+    _memory_change(scope, accept)
+
+
+@memory_app.command("decline")
+def memory_decline(
+    name: Annotated[str, typer.Argument(help="Its number, such as S4.")],
+    scope: Annotated[Path | None, _MEMORY_SCOPE] = None,
+) -> None:
+    """Turn a suggestion down; it is not asked again for 60 days."""
+
+    number = _memory_number(name, "S")
+
+    def decline(memory: Memory) -> str:
+        memory.decline(number)
+        return f"declined: S{number}"
+
+    _memory_change(scope, decline)
 
 
 @memory_app.command("add")
@@ -7286,6 +7359,15 @@ def watch_run(
         sys.stdout.write(json_lib.dumps(run_to_dict(run)) + "\n")
     else:
         _render_watch_run(run, Console(), dry_run=dry_run)
+    if not dry_run:
+        # feature 152: after the watcher's own work, and never able to fail it.
+        try:
+            from obi.core import memorypatterns
+
+            with _audit_capture(config, "memory-suggest"):
+                memorypatterns.run(config, notifier)
+        except Exception:
+            logging.getLogger("obi").exception("memory suggestions failed")
     raise typer.Exit(code=0)
 
 

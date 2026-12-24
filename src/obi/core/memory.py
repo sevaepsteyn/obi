@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from obi.core.audit import record_event
-from obi.core.memorystore import Fact, MemoryStore, StoreError
+from obi.core.memorystore import AlreadyAnswered, Fact, MemoryStore, StoreError, Suggestion
 from obi.core.toolset import LOW_RISK, ToolContext, ToolDefinition
 
 MAX_FACT = 300
@@ -102,6 +102,7 @@ class Memory:
     tz: tzinfo = UTC
     writer: str = ""
     surface: str = ""
+    suggests: bool = True
     clock: Callable[[], float] = field(default=time.time, compare=False)
 
     def written_by(self, writer: str, surface: str) -> Memory:
@@ -120,9 +121,46 @@ class Memory:
             store.close()
 
     def save(
-        self, text: str, *, until: str | None = None, replaces: int | None = None
+        self,
+        text: str,
+        *,
+        until: str | None = None,
+        replaces: int | None = None,
+        suggestion: int | None = None,
     ) -> tuple[Fact, bool]:
         """The fact and whether it is new. Raises :class:`MemoryRefused` with the reason."""
+
+        text, until = self.check(text, until)
+        now_us = int(self.clock() * 1e6)
+        store = MemoryStore(self.path)
+        try:
+            present = store.in_use(self._today())
+            if replaces is not None and replaces not in {f.id for f in present}:
+                raise MemoryRefused(f"there is no M{replaces} in use")
+            others = [f for f in present if f.id != replaces]
+            for fact in others:
+                if fact.text.lower() == text.lower() and fact.until == until:
+                    if suggestion is not None:
+                        store.answer(suggestion, "yes", by=self.writer, now_us=now_us, fact=fact.id)
+                    return fact, False
+            if sum(len(f.text) for f in others) + len(text) > MAX_TOTAL:
+                raise MemoryRefused("memory is full; ask me to forget something first")
+            try:
+                saved = store.save(
+                    text, said_by=self.writer, surface=self.surface, now_us=now_us,
+                    until=until, replaces=replaces, suggestion=suggestion,
+                )  # fmt: skip
+            except AlreadyAnswered as exc:
+                raise MemoryRefused(f"S{suggestion} is not waiting for an answer") from exc
+        finally:
+            store.close()
+        self._record("memory_save", saved.name, {"text": text, "until": until,
+                     "replaces": f"M{replaces}" if replaces else None,
+                     "suggestion": f"S{suggestion}" if suggestion else None})  # fmt: skip
+        return saved, True
+
+    def check(self, text: str, until: str | None = None) -> tuple[str, str | None]:
+        """The words and end date as they would be kept, or :class:`MemoryRefused`."""
 
         text = clean(text)
         if not text:
@@ -140,26 +178,58 @@ class Memory:
                 raise MemoryRefused(f"{until!r} is not a date (YYYY-MM-DD)") from exc
             if until < self._today():
                 raise MemoryRefused(f"{until} is already past")
+        return text, until or None
+
+    # suggestions (feature 152): obi may ask, only the operator's yes saves
+
+    @property
+    def can_answer(self) -> bool:
+        """A keyboard conversation with the operator, where a suggestion can be put and answered."""
+
+        return bool(self.writer) and self.surface in ("chat", "slack")
+
+    def waiting(self) -> list[Suggestion]:
+        if not self.path.exists():
+            return []
         store = MemoryStore(self.path)
         try:
-            present = store.in_use(self._today())
-            if replaces is not None and replaces not in {f.id for f in present}:
-                raise MemoryRefused(f"there is no M{replaces} in use")
-            others = [f for f in present if f.id != replaces]
-            for fact in others:
-                if fact.text.lower() == text.lower() and fact.until == (until or None):
-                    return fact, False
-            if sum(len(f.text) for f in others) + len(text) > MAX_TOTAL:
-                raise MemoryRefused("memory is full; ask me to forget something first")
-            saved = store.save(
-                text, said_by=self.writer, surface=self.surface,
-                now_us=int(self.clock() * 1e6), until=until or None, replaces=replaces,
+            return store.waiting(int(self.clock() * 1e6))
+        finally:
+            store.close()
+
+    def suggest(
+        self, key: str, text: str, *, why: str, source: str, until: str | None = None
+    ) -> Suggestion | None:
+        text, until = self.check(text, until)
+        store = MemoryStore(self.path)
+        try:
+            made = store.suggest(
+                key, text, until=until, why=why, source=source,
+                now_us=int(self.clock() * 1e6), today=self._today(),
             )  # fmt: skip
         finally:
             store.close()
-        self._record("memory_save", saved.name, {"text": text, "until": until or None,
-                     "replaces": f"M{replaces}" if replaces else None})  # fmt: skip
-        return saved, True
+        if made is not None:
+            self._record("memory_suggest", made.name, {"text": text, "until": until, "why": why})
+        return made
+
+    def accept(self, number: int) -> tuple[Fact, bool]:
+        """Save a suggestion with exactly the words that were shown."""
+
+        for one in self.waiting():
+            if one.id == number:
+                return self.save(one.text, until=one.until, suggestion=number)
+        raise MemoryRefused(f"S{number} is not waiting for an answer")
+
+    def decline(self, number: int) -> None:
+        store = MemoryStore(self.path)
+        try:
+            done = store.answer(number, "no", by=self.writer, now_us=int(self.clock() * 1e6))
+        finally:
+            store.close()
+        if not done:
+            raise MemoryRefused(f"S{number} is not waiting for an answer")
+        self._record("memory_decline", f"S{number}", {})
 
     def forget(self, number: int) -> Fact:
         missing = MemoryRefused(f"there is no M{number} in use")
@@ -218,6 +288,13 @@ _WRITER = (
 _READER = "Only an operator, in the terminal or a direct message to you on Slack, can change it."
 
 
+_WAITING = """
+SUGGESTED BY YOU, NOT CONFIRMED, so not facts: never use them to explain anything. The operator \
+answers "yes S4" or "no S4", or gives the words to save instead.
+{lines}
+"""
+
+
 def _line(fact: Fact, tz: tzinfo) -> str:
     day = datetime.fromtimestamp(fact.created_us / 1e6, tz).date().isoformat()
     until = f", until {fact.until}" if fact.until else ""
@@ -248,6 +325,15 @@ def prompt_block(memory: Memory | None, question: str = "") -> str:
     # Someone who cannot write, asking for it, must hear that and not "noted".
     if text or memory.writer or asks_to_change(question):
         text += _HOW.format(who=_WRITER if memory.writer else _READER)
+    if memory.can_answer and re.search(r"\bS\d+\b|suggest", question, re.IGNORECASE):
+        try:
+            waiting = memory.waiting()
+        except (StoreError, OSError):
+            waiting = []
+        if waiting:
+            text += _WAITING.format(
+                lines="\n".join(f"{s.name}: {s.text} (why: {s.why})" for s in waiting)
+            )
     return text
 
 
@@ -258,7 +344,7 @@ def from_config(config: Any) -> Memory | None:
     if not settings.enabled:
         return None
     tz = config.logs.tzinfo() if config.logs is not None else UTC
-    return Memory(settings.db_path.expanduser(), tz)
+    return Memory(settings.db_path.expanduser(), tz, suggests=settings.suggest)
 
 
 # --- the tools of one turn -----------------------------------------------------------------------
@@ -281,15 +367,30 @@ def _number(raw: object) -> int:
     return int(match[1])
 
 
+def _named_suggestions(memory: Memory, question: str) -> list[Suggestion]:
+    """Waiting suggestions this message names, as in "yes S4, but until May"."""
+
+    numbers = {int(n) for n in re.findall(r"\bS(\d{1,9})\b", question, re.IGNORECASE)}
+    if not numbers or not memory.can_answer:
+        return []
+    try:
+        return [s for s in memory.waiting() if s.id in numbers]
+    except (StoreError, OSError):
+        return []
+
+
 def turn_tools(
     memory: Memory | None, question: str, messages: list[dict[str, Any]]
 ) -> tuple[list[ToolDefinition], Changes]:
     """The tools for this one turn: none unless this message, from a writer, asks for them."""
 
     changes = Changes()
-    if memory is None or not memory.writer or not asks_to_change(question):
+    if memory is None or not memory.writer:
         return [], changes
-    said = _stems(said_in(messages))
+    named = _named_suggestions(memory, question)
+    if not named and not asks_to_change(question):
+        return [], changes
+    said = _stems(said_in(messages) + " ".join(s.text for s in named))
 
     def refused(why: object) -> str:
         return f"error: not changed — {why}"
@@ -302,7 +403,8 @@ def turn_tools(
         try:
             replaces = _number(args["replaces"]) if args.get("replaces") else None
             until = str(args.get("until") or "") or None
-            fact, new = memory.save(text, until=until, replaces=replaces)
+            answers = named[0].id if len(named) == 1 else None
+            fact, new = memory.save(text, until=until, replaces=replaces, suggestion=answers)
         except (MemoryRefused, StoreError) as exc:
             return refused(exc)
         when = f" (until {fact.until})" if fact.until else ""

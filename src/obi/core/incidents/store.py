@@ -336,6 +336,21 @@ class IncidentStore:
         )
         return Recurrence(tuple(int(end) for _, end in rows))
 
+    def outages(self, since_us: int) -> list[tuple[str, str, int, int, str | None]]:
+        """Finished outages: kind and name of the origin, start, end, logged cause (152)."""
+
+        return [
+            (str(kind), str(origin), int(first), int(end), cause)
+            for kind, origin, first, end, cause in self.conn.execute(
+                "SELECT origin_kind, origin, first_us, recovered_us, cause FROM incidents"
+                " WHERE first_us >= ? AND recovered_us IS NOT NULL AND announced_us IS NOT NULL"
+                " AND state NOT IN ('merged', 'blip')"
+                " UNION SELECT origin_kind, origin, first_us, recovered_us, NULL FROM past"
+                " WHERE first_us >= ? ORDER BY first_us",
+                (since_us, since_us),
+            )
+        ]
+
     def remember_past(self, incidents: Iterable[Incident]) -> int:
         """Keep replayed outages from before recording began, for :meth:`recurrence`."""
 

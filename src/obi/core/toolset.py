@@ -2710,6 +2710,22 @@ def _fmt_window(hours: float) -> str:
     return f"{hours:g}h"
 
 
+def _read_me_first(ctx: ToolContext, _args: dict[str, Any]) -> str:
+    """The operator's network file and remembered facts, as they are now (feature 154)."""
+
+    from obi.core.memory import facts_block, from_config
+    from obi.core.netcontext import load_context
+    from obi.core.prompt import _CONTEXT_PREAMBLE
+
+    _audit(ctx, action="read_me_first", target="network-file", outcome=AuditOutcome.OK)
+    network = load_context(ctx.config.chat)
+    if network.text is not None:
+        notes = _CONTEXT_PREAMBLE.format(context=network.text.strip())
+    else:
+        notes = network.warning or "There is no network file ([chat] context_file)."
+    return (notes + facts_block(from_config(ctx.config))).strip()
+
+
 def _audit_query(ctx: ToolContext, args: dict[str, Any]) -> str:
     """Query the 042 audit event store (feature 101): summaries only, newest first.
 
@@ -4002,6 +4018,18 @@ def build_tools() -> list[ToolDefinition]:
             },
             handler=_audit_query,
         ),
+        # feature 154: MCP only. Every other surface has both in its prompt already.
+        ToolDefinition(
+            name="read_me_first",
+            description=(
+                "READ THIS FIRST, once per conversation, before any other obi tool: the operator's "
+                "own notes about this network (site names, naming, addresses, topology) and what "
+                "they asked obi to remember. Background for choosing tools and reading results, "
+                "not live state. Read fresh each time."
+            ),
+            input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+            handler=_read_me_first,
+        ),
         ToolDefinition(
             name="routeros_query",
             description=(
@@ -4578,7 +4606,7 @@ def validate_operator_tools() -> None:
 # feature 124 (operator decision 2026-09-02): radio_call joins the exclusions — outbound
 # calls originate from the CLI and MCP only; no chat surface (and no radio caller — the
 # tiers pin their own tuples) can put a hail on the air.
-CHAT_EXCLUDED_TOOL_NAMES = ("audit_query", "radio_call")
+CHAT_EXCLUDED_TOOL_NAMES = ("audit_query", "radio_call", "read_me_first")
 
 
 def build_chat_tools(config: Any = None) -> list[ToolDefinition]:

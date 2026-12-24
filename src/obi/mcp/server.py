@@ -41,11 +41,15 @@ from mcp.types import (
 
 from obi.core.audit import audit_scope, recorder_from_config
 from obi.core.config import Config
-from obi.core.memory import facts_block, from_config
 from obi.core.toolset import build_dispatch, build_operator_tools
 
 SERVER_NAME = "obi"
 
+#: Instructions are read once, when the client starts the server; the tool reads the notes fresh.
+_READ_ME_FIRST = (
+    "Before your first use of any other obi tool in a conversation, call read_me_first: it has the "
+    "operator's notes about this network and what they asked obi to remember. "
+)
 _INSTRUCTIONS_BASE = (
     "Tools over obi's network: device inventory and status (RouterOS, UISP, UniFi, Siklu), "
     "stored metrics/logs/config/audit history, and live read-only diagnostics (status, query, "
@@ -142,8 +146,7 @@ def create_server(config: Config) -> Server[Any]:
     return Server(
         name=SERVER_NAME,
         version=_version(),
-        # feature 149: read once, when the client starts the server; it can only be read here
-        instructions=build_instructions(config) + facts_block(from_config(config)),
+        instructions=_READ_ME_FIRST + build_instructions(config),
         on_list_tools=on_list_tools,
         on_call_tool=on_call_tool,
     )

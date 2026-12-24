@@ -1360,7 +1360,7 @@ class FakeNotifier:
             return self.result
         return DeliveryResult(delivered=len(findings), failed=0)
 
-    def deliver_status(self, text: str) -> DeliveryResult:
+    def deliver_status(self, text: str, *, label: str = "") -> DeliveryResult:
         self.status_messages.append(text)
         if self.raises:
             raise RuntimeError("notifier boom")

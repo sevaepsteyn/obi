@@ -47,6 +47,7 @@ _EXPECTED = {
     # feature 101: obi's own audit trail, summaries only — a local store read. Registered,
     # but since 105 served ONLY via MCP (see the chat-set test below).
     "audit_query",
+    "read_me_first",
     "routeros_query",
     "routeros_ping",
     "routeros_traceroute",
@@ -87,8 +88,9 @@ def test_chat_set_is_the_registry_minus_the_mcp_only_tools() -> None:
     # Feature 105: the conversational surfaces (chat/Slack/voice/web/XR share one runtime)
     # get the registry minus the operator-only tools: audit_query (105, operator-only
     # disclosure) and radio_call (124, outbound calls originate from CLI+MCP only —
-    # operator decision 2026-09-02). Both stay reachable via MCP (Claude Desktop/Code).
-    assert set(CHAT_EXCLUDED_TOOL_NAMES) == {"audit_query", "radio_call"}
+    # operator decision 2026-09-02), and read_me_first (154): what it returns is already in
+    # their prompt. All stay reachable via MCP (Claude Desktop/Code).
+    assert set(CHAT_EXCLUDED_TOOL_NAMES) == {"audit_query", "radio_call", "read_me_first"}
     # 103/2.0.0: the chat set's base is the operator toolset, so the wled writes ride in.
     assert {tool.name for tool in build_chat_tools()} == (
         _EXPECTED - set(CHAT_EXCLUDED_TOOL_NAMES)

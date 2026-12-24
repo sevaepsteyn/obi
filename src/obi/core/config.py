@@ -460,6 +460,7 @@ class MemorySettings:
     """What the operator tells obi to remember (feature 149), from ``[memory]``. On by default."""
 
     enabled: bool = True
+    suggest: bool = True  # feature 152: obi may ask whether to remember something
     db_path: Path = field(default_factory=default_memory_db_path)
 
 
@@ -3323,11 +3324,14 @@ def _parse_memory(raw: object) -> MemorySettings:
 
     if raw is None:
         return MemorySettings()
-    if not isinstance(raw, dict) or not isinstance(raw.get("enabled", True), bool):
-        raise ConfigError("[memory] is a table; enabled is true or false")
+    if not isinstance(raw, dict) or not all(
+        isinstance(raw.get(name, True), bool) for name in ("enabled", "suggest")
+    ):
+        raise ConfigError("[memory] is a table; enabled and suggest are true or false")
     db_raw = raw.get("db_path")
     return MemorySettings(
         enabled=raw.get("enabled", True),
+        suggest=raw.get("suggest", True),
         db_path=Path(str(db_raw)).expanduser() if db_raw else default_memory_db_path(),
     )
 

@@ -523,7 +523,18 @@ a short plain-language description of what happened, and the specific log line(s
 """
 
 
-def watch_system_prompt() -> str:
-    """The autonomous watcher's judge/characterize system prompt (feature 014)."""
+_WATCH_CONTEXT_RULE = """\
+A note may explain a finding, and you may say so in it. It is never a reason to leave out, soften or
+delay one.
+"""
 
-    return WATCH_SYSTEM_PROMPT
+
+def watch_system_prompt(context: str | None = None) -> str:
+    """The autonomous watcher's judge/characterize system prompt (feature 014).
+
+    ``context`` is the operator's network file (feature 154), framed as it is in chat."""
+
+    if context is None:
+        return WATCH_SYSTEM_PROMPT
+    notes = _CONTEXT_PREAMBLE.format(context=context.strip())
+    return WATCH_SYSTEM_PROMPT + "\n" + notes + _WATCH_CONTEXT_RULE

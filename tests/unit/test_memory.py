@@ -277,17 +277,19 @@ def test_the_radio_uses_memory_and_cannot_change_it(
         assert _offered(runtime, -1) == set()
 
 
-def test_mcp_clients_are_given_the_facts_and_no_way_to_change_them(
-    tmp_path: Path, memory: Memory
-) -> None:
+def test_mcp_clients_are_given_the_facts(tmp_path: Path, memory: Memory) -> None:
+    from obi.chat.session import build_tool_context
+    from obi.core.toolset import build_dispatch
     from obi.mcp.server import create_server
 
     memory.save("Relay is short on solar")
     config = chat_config(tmp_path)
     config.memory = MemorySettings(db_path=memory.path)
-    assert "Relay is short on solar" in str(create_server(config).instructions)
+    read = build_dispatch(build_tool_context(config), build_operator_tools())["read_me_first"]
+    assert "read_me_first" in str(create_server(config).instructions)
+    assert "Relay is short on solar" in read({})
     config.memory.enabled = False
-    assert "Relay is short" not in str(create_server(config).instructions)
+    assert "Relay is short" not in read({})
 
 
 def test_only_the_terminal_chat_may_list_what_it_was_told(memory: Memory) -> None:

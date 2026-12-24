@@ -83,7 +83,7 @@ With no `model` set, obi follows the newest Sonnet. Once a day `obi watch` looks
 
 ### Network context (optional)
 
-Point `[chat].context_file` at a free-form document describing your network — site names, device-naming grammar, address planes, topology. Chat reads it once at startup to **interpret your terminology** and pick the right tools (so "the cedar gateway" resolves to `cedar-gw`).
+Point `[chat].context_file` at a free-form document describing your network — site names, device-naming grammar, address planes, topology. Chat reads it once at startup, and the hourly watcher at each run, to **interpret your terminology** and pick the right tools (so "the cedar gateway" resolves to `cedar-gw`).
 
 - It is reference for interpretation only: every fact is still grounded in tool output, never answered from the document.
 - Keep it under **16 KiB** and put **no credentials** in it — it is sent to the cloud model as background.
@@ -130,6 +130,7 @@ obi mcp serve     # the stdio server itself (clients launch this; rarely run by 
 What it serves:
 
 - The tool list is **derived from the one operator toolset**: a tool added to obi appears in both clients with no extra work, and a parity test fails the suite if the surfaces diverge.
+- Claude is asked to call `read_me_first` before obi's other tools: it returns your [network file](#terminal-obi-chat) and what obi [remembers](./memory.md), read fresh each time.
 - It includes the audit trail tool `audit_query`, which is served **only** here — the trail is operator-only disclosure, so the conversational surfaces don't carry it.
 - It includes the portal lighting tools `wled_status` / `wled_set` / `wled_revert` (see [lighting.md](./lighting.md)). That allowlisted, snapshot-revertible lighting is the one write capability; network devices stay read-only with per-tool bounds.
 - Results carry the same redaction chat gets, and every call lands in the audit trail as `source="mcp"`.
