@@ -134,4 +134,14 @@ What it serves:
 - It includes the audit trail tool `audit_query`, which is served **only** here — the trail is operator-only disclosure, so the conversational surfaces don't carry it.
 - It includes the portal lighting tools `wled_status` / `wled_set` / `wled_revert` (see [lighting.md](./lighting.md)). That allowlisted, snapshot-revertible lighting is the one write capability; network devices stay read-only with per-tool bounds.
 - Results carry the same redaction chat gets, and every call lands in the audit trail as `source="mcp"`.
-- The server is stdio-only: nothing listens on a port and nothing is reachable off this machine.
+- The server is stdio-only: it does not listen on a port.
+
+### From another computer
+
+Let the other computer start the server over SSH. It needs an SSH key that works without a password prompt; use full paths, because a remote command does not load your shell profile.
+
+```bash
+claude mcp add --scope user obi -- ssh -T you@obi-host /path/to/obi/.venv/bin/obi mcp serve
+```
+
+For Claude Desktop, use `/usr/bin/ssh` as the `command` and the rest as `args`. The key gives a login on the obi machine, not only these tools, unless you restrict it in `authorized_keys`. Whoever connects has every tool above, including the audit trail.

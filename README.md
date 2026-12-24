@@ -60,7 +60,7 @@ network, with recorded chats replayed. It runs entirely in your browser.
 <td width="50%"><a href="docs/guide/config-backup.md"><img src="docs/images/config-diff.png" alt="Config backup"></a></td>
 </tr>
 <tr>
-<td width="50%" valign="top"><b>Ask obi</b><br>Chat in the terminal, Slack, Claude Desktop / Claude Code (MCP)<br><sub>Guide: <a href="docs/guide/chat.md">chat</a></sub></td>
+<td width="50%" valign="top"><b>Ask obi</b><br>Chat in the terminal, Slack, Claude Desktop / Claude Code (MCP); it remembers what you tell it<br><sub>Guide: <a href="docs/guide/chat.md">chat</a>, <a href="docs/guide/memory.md">memory</a></sub></td>
 <td width="50%"><a href="docs/guide/chat.md"><img src="docs/images/demo-chat.gif" alt="Ask obi"></a></td>
 </tr>
 <tr>
@@ -84,6 +84,9 @@ network, with recorded chats replayed. It runs entirely in your browser.
 </tr>
 <tr>
 <td colspan="2" valign="top"><b>Watcher</b><br>Hourly LLM review of logs and metrics, findings to Slack<br><sub>Guide: <a href="docs/guide/watcher.md">watcher</a></sub></td>
+</tr>
+<tr>
+<td colspan="2" valign="top"><b>Incidents</b><br>One dead relay is one incident, with where it started and what it cut off; optionally one Slack thread each<br><sub>Guide: <a href="docs/guide/incidents.md">incidents</a></sub></td>
 </tr>
 <tr>
 <td width="50%" valign="top"><b>Dashboard and paging</b><br>One status board, in the browser or full-screen in the terminal; maintenance mode, pager alerts<br><sub>Guide: <a href="docs/guide/dashboard.md">dashboard</a>, <a href="docs/setup/paging.md">paging</a></sub></td>

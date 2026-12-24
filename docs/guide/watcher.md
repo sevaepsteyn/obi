@@ -25,6 +25,8 @@ Each cycle reads only the syslog rows ingested since the last run (see [logs.md]
 - If the model's reply hits its length limit (`[watch] max_tokens`, default 16000), it is asked again at once with more room (four times, at most 20000). Every such case shows as `reply_cut_off` in `obi watch status` and the heartbeat. If the second try is cut off too, you get a message saying how many lines are waiting.
 - If the model is unreachable or has not finished, the run is `degraded` and those lines are analyzed on the next run. Lines that fail three times with the model reachable are skipped, with a finding that says which.
 - Log text is passed to the model as untrusted data, never as instructions.
+- The model also gets your network file (`[chat] context_file`, see [chat.md](./chat.md)) and what obi [remembers](./memory.md), read at each run. They can explain a finding; the model is told they are never a reason to leave one out.
+- After its own work, the run looks for places that keep going down and may ask whether to remember that: see [suggestions](./memory.md#suggestions).
 - Findings are reviewed from the CLI; set `slack_notify = true` to also DM them to the operator.
 
 ```toml
