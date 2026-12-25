@@ -1782,6 +1782,8 @@ class ConfigsIngestReport:
     results: list[CaptureResult] = field(default_factory=list)
     repo_path: str = ""
     detail: str | None = None
+    # feature 158: routers found on another version than the inventory had: identity -> (old, new)
+    version_changes: dict[str, tuple[str | None, str]] = field(default_factory=dict)
 
 
 @dataclass

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -150,6 +151,31 @@ def load(path: Path) -> Inventory | None:
     if not path.exists():
         return None
     return from_dict(json.loads(path.read_text()))
+
+
+def refresh_versions(path: Path, seen: Mapping[str, str]) -> dict[str, tuple[str | None, str]]:
+    """Set the software version of known devices from ``seen`` (address -> version), feature 158.
+
+    A crawl is run by hand, so between crawls an upgrade would go unnoticed. Changes nothing else:
+    no entry is added, and ``last_seen`` still means the last crawl. Returns what changed, by
+    identity, as ``(old, new)``. The file is read and replaced at once, so a crawl that finished
+    meanwhile is not undone.
+    """
+
+    inventory = load(path)
+    if inventory is None:
+        return {}
+    changed: dict[str, tuple[str | None, str]] = {}
+    for entry in inventory.entries:
+        new = next((seen[a] for a in (entry.address, *entry.alt_addresses) if a in seen), None)
+        # The crawl stores "7.1.2 (stable)", an export says "7.1.2": the same version.
+        if new is None or (entry.version or "").split(" ")[0] == new:
+            continue
+        changed[entry.identity or entry.address] = (entry.version, new)
+        entry.version = new
+    if changed:
+        save(inventory, path)
+    return changed
 
 
 def reconcile(previous: Inventory | None, fresh: Inventory) -> Inventory:

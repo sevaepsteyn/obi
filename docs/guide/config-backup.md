@@ -51,7 +51,8 @@ obi configs diff core-gw-1 --since 1w            # what changed in the last week
 - **Secrets.** `/export` hides passwords, wireless keys and IPsec secrets. The one value it leaves cleartext, the **SNMP community**, is scrubbed before storing, so no secret enters the repo.
 - **Commits only on change.** The volatile `/export` timestamp header is normalized away, so an unchanged device never produces a commit.
 - **Failures.** An unreachable device is recorded and skipped without affecting the others; its last-known version is retained.
-- **Audit.** Every run writes one audit record with counts only, never config text ([audit.md](./audit.md)).
+- **Audit.** Every run writes one audit record with counts and version changes, never config text ([audit.md](./audit.md)).
+- **Versions.** Each run also corrects the RouterOS version in the inventory, so upgrades show up without a new `obi routeros discover`, even when the config did not change. The run prints each change (`version_changes` with `--json`) and records it in the audit trail. An unreachable device keeps its last known version, and a new device still needs a crawl.
 
 ## Scheduling
 

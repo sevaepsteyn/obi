@@ -48,6 +48,8 @@ class Rules:
     #: Two of home's routers losing their internet probes this close together: it is the internet.
     probe_us: int = 5 * MINUTE
     late_cause_us: int = 24 * HOUR
+    #: A failure that cut nobody off and has lasted this long is a problem of its own (156).
+    standing_us: int = 6 * HOUR
     max_readings: int = 6
 
 
@@ -233,9 +235,30 @@ class Engine:
     def _note(self, incident: Incident, event: Event) -> None:
         incident.timeline.append((event.at_us, event.text))
 
+    def _stands(self, incident: Incident, at_us: int) -> bool:
+        """Broken for hours before ``at_us`` and cut nothing off: no part of what follows."""
+
+        old = at_us - incident.first_us >= self.rules.standing_us
+        return old and incident.state in LIVE and not incident.cut
+
+    def part_standing(self, now_us: int) -> None:
+        """Take out of an outage the links that had stood broken before it (recorded before 156)."""
+
+        for incident in list(self.incidents):
+            if incident.state not in LIVE or incident.cut_us is None:
+                continue
+            limit = incident.cut_us - self.rules.standing_us
+            for item, member in list(incident.members.items()):
+                if member.kind == "link" and member.down and member.down_us <= limit:
+                    del incident.members[item]
+                    self._split({item: member}, now_us, f"was down before {incident.id}")
+
     def _joins(self, event: Event) -> list[Incident]:
         rules, sites = self.rules, set(event.place.sites)
         found = []
+        for incident in self.incidents:
+            if event.place.item in incident.members and self._stands(incident, event.at_us):
+                return [incident]
         for incident in self.incidents:
             if incident.state == MERGED or not incident.members:
                 continue
@@ -245,7 +268,10 @@ class Engine:
             same = bool(sites & incident.cut) or any(
                 event.place.item == m.item
                 or (
-                    m.down and event.place.kind == m.kind == "link" and event.place.sites == m.sites
+                    m.down
+                    and event.place.kind == m.kind == "link"
+                    and event.place.sites == m.sites
+                    and not self._stands(incident, event.at_us)
                 )
                 for m in incident.members.values()
             )
@@ -327,7 +353,7 @@ class Engine:
             end = incident.recovered_us
             if incident.state in (BLIP, MERGED) or now_us - event.at_us > self.rules.late_cause_us:
                 continue
-            if event.at_us < incident.first_us - 5 * MINUTE:
+            if event.at_us < incident.first_us - 5 * MINUTE or self._stands(incident, event.at_us):
                 continue
             if end is not None and event.at_us > end + self.rules.settle_us:
                 continue
@@ -406,12 +432,15 @@ class Engine:
             return
         for item in rest:
             del incident.members[item]
+        self._split(rest, now_us, f"still down after {incident.id}")
+
+    def _split(self, members: dict[str, Member], now_us: int, note: str) -> None:
         other = Incident(
-            f"INC-{self.next_number:04d}", min(m.down_us for m in rest.values()), now_us, now_us
+            f"INC-{self.next_number:04d}", min(m.down_us for m in members.values()), now_us, now_us
         )
         self.next_number += 1
-        other.members = rest
-        other.timeline.append((now_us, f"still down after {incident.id}"))
+        other.members = members
+        other.timeline.append((now_us, note))
         self.incidents.append(other)
         self._judge(other)
 
@@ -431,6 +460,11 @@ class Engine:
         cut = self.sites.cut_off(everything, self._dark(incident)) - self.sites.cut_off(
             self._failed(without=incident)
         )
+        # What another incident has lost since is not this one's doing.
+        for other in self.incidents:
+            lost = other is not incident and other.state in LIVE and other.cut
+            if lost and self._stands(incident, other.began_us):
+                cut -= other.cut
         if incident.origin_kind == "internet":
             pass  # a router has now seen a neighbour go: judge afresh
         elif not cut and incident.severity == "outage":
@@ -538,6 +572,8 @@ class Engine:
                 effects += self._merge(other, incident, now_us)
                 continue
             if not all(set(m.sites) & incident.cut for m in other.members.values()):
+                continue
+            if self._stands(other, incident.began_us):
                 continue
             later = other.first_us >= incident.first_us - self.rules.burst_us
             if not later and other.severity == "outage":

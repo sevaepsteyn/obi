@@ -1396,6 +1396,8 @@ def judge_incident_service(
     doing = "recording, sends nothing"
     if status.get("stage", "silent") != "silent":
         doing = "messages paused" if status.get("paused") else "sending messages"
+        if doing != "messages paused" and status.get("stage") == "fold":
+            doing = "sending messages in place of single alerts"
         since = status.get("waiting_since")
         if ok and since and (now_us - since) / 1e6 > INCIDENT_MESSAGES_LATE_S:
             return PipelineFeed(
@@ -1509,6 +1511,9 @@ def collect_pipeline_feeds(
 #: :func:`format_slack_page`). Return ``(delivered, error)`` for the PRIMARY channel — it
 #: drives the retry loop. Contract: specs/106-dash-link-incidents/contracts/pager-events.md.
 DeliverFn = Callable[["PagerEvent"], "tuple[bool, str | None]"]
+#: The error of a delivery that only waits for an incident to tell it (156): tried again next cycle,
+#: and no fault of the channel.
+HELD = "held for an incident"
 
 
 @dataclass(frozen=True)
@@ -1713,12 +1718,15 @@ def run_pager(
     retired: list[str] = []  # 135: paged entries dropped because their item entered maintenance
     failed = 0
     delivery_error: str | None = None
+    held_keys: set[str] = set()
 
     def _send(event: PagerEvent) -> bool:
         nonlocal failed, delivery_error
         ok, error = deliver(event)
         if ok:
             sent.append(event)
+        elif error == HELD:
+            held_keys.update(member.key for member in event.members)
         else:
             failed += 1
             delivery_error = error or "delivery failed"
@@ -1806,8 +1814,6 @@ def run_pager(
             entry.setdefault("cleared_at_us", now_us)
             recover_keys.append(key)
         to_recover[tile.signal] = recover_keys
-
-    held_keys: set[str] = set()
 
     if not first_run:
         # Pass 2 — mass coalesce per signal (precedence 1; a site-wide event outranks links).

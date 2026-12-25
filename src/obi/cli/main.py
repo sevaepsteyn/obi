@@ -2972,6 +2972,7 @@ def dash_run(
     # (and the retry driver). Secondary channels (102) compose here, best-effort, deduping
     # on event.event_id — see specs/106-dash-link-incidents/contracts/pager-events.md.
     pager_deliver: dash_mod.DeliverFn | None = None
+    fold: Any = None
     if config.dash.pager.enabled:
         from obi.slack.notifier import SlackNotifier
 
@@ -2982,6 +2983,17 @@ def dash_run(
             return result.failed == 0 and result.error is None, result.error
 
         pager_deliver = slack_deliver
+        # 156: what an incident already told is recorded there instead of sent. Inside the paging
+        # transport, which goes on seeing every event.
+        if config.incidents is not None and config.incidents.stage == "fold":
+            from obi.core.incidents.cover import Cover, Fold
+
+            pager_deliver = fold = Fold(
+                slack_deliver,
+                state_dir=config.dash.state_dir,
+                load=lambda: Cover.load(config, int(_utcnow().timestamp() * 1_000_000)),
+                now_us=int(_utcnow().timestamp() * 1_000_000),
+            )
         # 102: paging as an additional transport, opt-in TWICE ([paging] present AND
         # [paging.alerts] enabled). Slack stays the primary and drives the retry loop —
         # the composite returns the Slack result unchanged; pages are additive,
@@ -2998,7 +3010,7 @@ def dash_run(
                 notifier.deliver_status(text, label="dash page")
 
             pager_deliver = wrap_deliver(
-                slack_deliver,
+                pager_deliver,
                 config.paging,
                 state_dir=config.dash.state_dir,
                 notify=notify_paging_failure,
@@ -3013,6 +3025,8 @@ def dash_run(
             Console().print("dash: previous cycle still running — skipped")
             raise typer.Exit(code=0)
         with _audit_capture(config, "cli:dash-run"):
+            if fold is not None:
+                fold.release()
             board = dash_mod.run_cycle(config, now_us=now_us, pager_deliver=pager_deliver)
     duration_s = _time.monotonic() - started
 
@@ -6988,6 +7002,10 @@ def configs_ingest_cmd(
         f"{('[red]' + str(report.failed) + ' failed[/red]') if report.failed else '0 failed'}  "
         f"[dim]{escape(report.repo_path)}[/dim]"
     )
+    for name, (old, new) in report.version_changes.items():
+        console.print(f"{escape(name)}: RouterOS {escape(old or 'unknown')} → {escape(new)}")
+    if report.detail:
+        console.print(f"[yellow]{escape(report.detail)}[/yellow]")
     if report.results:
         table = Table(show_header=True, header_style="bold")
         for column in ("Device", "Address", "Outcome", "Note"):
@@ -8088,12 +8106,14 @@ def incidents_show(
     try:
         found = store.incident(name.upper())
         effects = store.effects(name.upper())
+        withheld = store.withheld(name.upper())
     finally:
         store.close()
     if found is None:
         typer.echo(f"no incident {name}", err=True)
         raise typer.Exit(code=1)
-    typer.echo(history.describe_fully(found, effects, config.logs.tzinfo() if config.logs else UTC))
+    tz = config.logs.tzinfo() if config.logs else UTC
+    typer.echo(history.describe_fully(found, effects, tz, withheld=withheld))
 
 
 @incidents_app.command("replay")
@@ -8260,6 +8280,10 @@ app.add_typer(demo_app, name="demo")
 from obi.cli.identity import identity_app  # noqa: E402 - feature 137 group, own module
 
 app.add_typer(identity_app, name="identity")
+
+from obi.cli.lab import lab_app  # noqa: E402 - feature 157 group, own module
+
+app.add_typer(lab_app, name="lab")
 
 
 def _demo_setup(

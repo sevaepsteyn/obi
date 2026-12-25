@@ -133,6 +133,7 @@ class IncidentService:
         self.status.names = json.loads(store.get("names") or "[]")
         self._remap([], now_us)
         store.restore(self.engine, now_us)
+        self.engine.part_standing(now_us)
         clock, cursor = store.get("clock_us"), store.get("cursor")
         self._last_cycle_us = self._last_line_us = now_us
         if clock is None or cursor is None:

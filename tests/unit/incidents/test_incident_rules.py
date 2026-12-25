@@ -17,6 +17,7 @@ from obi.core.incidents.engine import (
     Effect,
     Engine,
     Incident,
+    Rules,
 )
 from obi.core.incidents.events import Event, classify
 from obi.core.incidents.map import SiteMap
@@ -474,3 +475,65 @@ def test_an_outage_began_when_the_site_was_lost_not_with_the_first_link(sites: S
     engine.step(_watch(sites, 540, "hub-gw", "hub-relay-70"), T0 + 9 * MINUTE)
     engine.tick(T0 + 10 * MINUTE)
     assert incident.origin == "relay" and incident.began_us == T0 + 9 * MINUTE
+
+
+DAY = 24 * 3600
+
+
+def _night(sites: SiteMap, at: float) -> list[Event]:
+    """The relay goes dark for an hour. Its 70 GHz link was, and stays, broken."""
+
+    seventy = "hub~relay~70"
+    return [e for e in (*_relay_dies(sites, at), *_relay_returns(sites, at + 3600))
+            if e.place.item != seventy]  # fmt: skip
+
+
+def test_a_standing_fault_keeps_its_own_incident_through_outages(sites: SiteMap) -> None:
+    broken = _dash(sites, 0, "hub-ptp-relay-70", "down")
+    events = [broken, *_night(sites, DAY), _boot(sites, DAY + 3500), *_night(sites, 2 * DAY)]
+    engine = replay(events, sites).engine
+    link, *outages = _announced(engine)
+    assert (link.origin, link.severity, link.first_us) == ("hub~relay~70", "degraded", T0)
+    assert link.state == OPEN and link.cause is None and list(link.members) == ["hub~relay~70"]
+    assert [(i.origin, i.behind) for i in outages] == [("relay", ("alpha", "bravo"))] * 2
+    assert all(i.state == CLOSED and "hub~relay~70" not in i.members for i in outages)
+    assert outages[0].cause == "power_loss"
+
+
+def test_a_standing_fault_that_flickers_during_an_outage_stays_apart(sites: SiteMap) -> None:
+    engine = Engine(sites)
+    engine.step(_watch(sites, 0, "hub-gw", "hub-relay-70"), T0)
+    engine.tick(T0 + 6 * MINUTE)
+    for event in _relay_dies(sites, DAY):
+        if event.place.item != "hub~relay~70":
+            engine.step(event, event.at_us)
+    engine.tick(T0 + 24 * HOUR + 2 * MINUTE)
+    for at, word in ((DAY + 300, "up"), (DAY + 330, "down")):
+        engine.step(_watch(sites, at, "hub-gw", "hub-relay-70", word), T0 + at * SECOND)
+    link, outage = _announced(engine)
+    assert (link.origin, link.severity, link.cut) == ("hub~relay~70", "degraded", frozenset())
+    assert outage.origin == "relay" and "hub~relay~70" not in outage.members
+
+
+def test_a_standing_fault_absorbed_earlier_is_taken_out(sites: SiteMap) -> None:
+    engine = Engine(sites, Rules(standing_us=99 * 24 * HOUR))  # the rule as it was
+    for event in [_dash(sites, 0, "hub-ptp-relay-70", "down"), *_night(sites, DAY)[:4]]:
+        engine.step(event, event.at_us)
+        engine.tick(event.at_us)
+    now = T0 + 25 * HOUR
+    engine.tick(now)
+    assert ["hub~relay~70" in i.members for i in _announced(engine)] == [True]
+    engine.rules = Rules()
+    engine.part_standing(now)
+    engine.part_standing(now)
+    outage, link = engine.incidents
+    assert outage.origin == "relay" and "hub~relay~70" not in outage.members
+    assert (link.origin, link.severity, link.first_us) == ("hub~relay~70", "degraded", T0)
+    assert [e.reason for e in engine.tick(now + 6 * MINUTE) if e.incident == link.id
+            and e.kind == "post"] == ["opened"]  # fmt: skip
+
+
+def test_a_restart_days_later_does_not_explain_a_standing_fault(sites: SiteMap) -> None:
+    events = [_dash(sites, 0, "hub-ptp-relay-70", "down"), _boot(sites, DAY)]
+    (link,) = _announced(replay(events, sites).engine)
+    assert link.cause is None and link.state == OPEN

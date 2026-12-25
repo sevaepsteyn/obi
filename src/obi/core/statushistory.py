@@ -188,6 +188,8 @@ def record_board(conn: sqlite3.Connection, board: Board) -> int:
             continue
         readable = any(sig == key[0] and name.startswith(f"{key[1]}|") for sig, name in seen)
         new = "green" if readable else ABSENT
+        if new == state:
+            continue  # already recorded as readable: nothing has changed since
         detail = "readable again" if readable else "no longer on the dashboard"
         latest.append((*key, label, new, now_us, detail, maintenance))
         held = now_us - since_us

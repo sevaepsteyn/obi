@@ -123,6 +123,20 @@ def test_an_unreadable_router_is_not_a_recovery(conn: sqlite3.Connection) -> Non
     ]
 
 
+def test_a_router_that_stays_readable_is_recorded_once(conn: sqlite3.Connection) -> None:
+    def cycle(minute: int, *items: Item) -> int:
+        board = _board(T0 + minute * MIN, *items, signal="netwatch")
+        return statushistory.record_board(conn, board)
+
+    link, unread = _item("green", key="hub-gw|192.0.2.1"), _item("stale", key="hub-gw")
+    cycle(0, link)
+    assert [cycle(1, unread), cycle(2, link)] == [1, 1]
+    assert [cycle(minute, link) for minute in range(3, 10)] == [0] * 7
+    assert cycle(10, unread) == 1
+    last = _find(conn).changes[-1]
+    assert (last.old, last.new, last.held_s) == ("green", "stale", 8 * 60)
+
+
 def test_search_filters_and_bounds(conn: sqlite3.Connection) -> None:
     statushistory.record_board(
         conn, _board(T0, _item("green"), _item("green", key="a_b"), _item("green", key="axb"))

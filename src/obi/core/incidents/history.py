@@ -77,7 +77,11 @@ def describe(incident: Incident, tz: tzinfo) -> str:
 
 
 def describe_fully(
-    incident: Incident, effects: list[tuple[int, str, str, str]], tz: tzinfo, lines: int = 60
+    incident: Incident,
+    effects: list[tuple[int, str, str, str]],
+    tz: tzinfo,
+    lines: int = 60,
+    withheld: list[tuple[int, str, str]] | None = None,
 ) -> str:
     """What failed, every line of evidence, and what obi did or would have done about it."""
 
@@ -96,6 +100,9 @@ def describe_fully(
         for at, kind, reason, state in effects[:lines]:
             note = "" if silent else f" ({'sent' if state == 'done' else state})"
             out.append(f"  {_when(at, tz)}  {kind}: {reason}{note}")
+    if withheld:
+        out += ["", f"Other alerts not sent because this told them: {len(withheld)}"]
+        out += [f"  {_when(at, tz)}  {source}: {text}" for at, source, text in withheld[-lines:]]
     return "\n".join(out)
 
 

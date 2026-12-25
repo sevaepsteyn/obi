@@ -79,6 +79,14 @@ _MIGRATIONS = (
     ) WITHOUT ROWID;
     CREATE INDEX idx_effects_due ON effects (state) WHERE state IN ('pending', 'sending');
     """,
+    # v3 (feature 156): other alerts not sent because the incident had told it.
+    """
+    CREATE TABLE withheld (
+        id INTEGER PRIMARY KEY, incident TEXT NOT NULL, at_us INTEGER NOT NULL,
+        source TEXT NOT NULL, text TEXT NOT NULL
+    );
+    CREATE INDEX idx_withheld_incident ON withheld (incident, at_us);
+    """,
 )
 
 
@@ -366,6 +374,51 @@ class IncidentStore:
         with self.transaction():
             self.conn.executemany("INSERT OR REPLACE INTO past VALUES (?, ?, ?, ?)", rows)
         return len(rows)
+
+    # --- folding (feature 156) -------------------------------------------------------------
+
+    def recent(self, since_us: int) -> list[Incident]:
+        """Open incidents, and those closed since then; oldest first."""
+
+        marks = ", ".join("?" * len(LIVE))
+        rows = self.conn.execute(
+            f"SELECT body FROM incidents WHERE state IN ({marks})"
+            " OR (state = 'closed' AND changed_us > ?) ORDER BY first_us",
+            (*LIVE, since_us - 24 * HOUR),
+        )
+        found = [load_incident(body) for (body,) in rows]
+        return [i for i in found if i.closed_us is None or i.closed_us > since_us]
+
+    def told(self) -> set[str]:
+        """Everything the operator has a message about."""
+
+        return {str(row[0]) for row in self.conn.execute("SELECT name FROM threads")}
+
+    def late(self) -> set[str]:
+        """Incidents with news that has not been delivered."""
+
+        return {
+            str(row[0])
+            for row in self.conn.execute(
+                "SELECT DISTINCT incident FROM effects WHERE state IN ('pending', 'sending')"
+                " AND kind IN ('post', 'reply')"
+            )
+        }
+
+    def withhold(self, name: str, at_us: int, source: str, texts: list[str]) -> None:
+        with self.transaction():
+            self.conn.executemany(
+                "INSERT INTO withheld (incident, at_us, source, text) VALUES (?, ?, ?, ?)",
+                [(name, at_us, source, text) for text in texts],
+            )
+
+    def withheld(self, name: str) -> list[tuple[int, str, str]]:
+        return [
+            (int(at), str(source), str(text))
+            for at, source, text in self.conn.execute(
+                "SELECT at_us, source, text FROM withheld WHERE incident = ? ORDER BY id", (name,)
+            )
+        ]
 
     # --- periods without sight -------------------------------------------------------------
 

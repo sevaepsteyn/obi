@@ -2,7 +2,7 @@
 
 obi crawls a MikroTik (RouterOS) network from a few seed devices, writes a durable inventory, and reports each device's live health. It is strictly read-only: it never changes device or network state.
 
-- **`obi routeros discover`** (run occasionally) follows each device's neighbor table outward, bounded by your scope, and writes the **inventory**: identity, address and provenance, no live health.
+- **`obi routeros discover`** (run occasionally) follows each device's neighbor table outward, bounded by your scope, and writes the **inventory**: identity, address, version and provenance, no live health. Between crawls, the hourly [config backup](./config-backup.md) keeps the RouterOS versions current; new devices still need a crawl.
 - **`obi status`** (run often) treats that inventory as the source of truth and reports live health (uptime, CPU, memory) as a table or JSON.
 - **`obi chat`** answers questions about the same data in plain language — see [chat.md](./chat.md).
 

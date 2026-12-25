@@ -9,6 +9,8 @@ switches, radios and access points, and puts an LLM in front of it.
 - **It watches on its own.** An hourly LLM review of logs and metrics posts findings to Slack,
   and a status dashboard pages on outages. Reacting to events as they happen (SNMP traps,
   syslog) is next.
+- **Try it on a copy first.** A virtual lab built from your routers' config backups, for rehearsing
+  upgrades and failures with no path to the real network.
 
 It grew up running the backbone of a large temporary event network (dozens of routers and
 point-to-point radios over many kilometres, run by a small volunteer team), so it is built for
@@ -93,6 +95,9 @@ network, with recorded chats replayed. It runs entirely in your browser.
 <td width="50%"><a href="docs/guide/dashboard.md"><img src="docs/images/dashboard.png" alt="Dashboard and paging"></a></td>
 </tr>
 <tr>
+<td colspan="2" valign="top"><b>Network lab</b><br>A virtual copy of your routers from their config backups: rehearse RouterOS upgrades, cut links, add loss, with no path to the real network<br><sub>Guide: <a href="docs/guide/lab.md">lab</a></sub></td>
+</tr>
+<tr>
 <td width="50%" valign="top"><b>Audit trail</b><br>Every query, tool call and write, full-text searchable<br><sub>Guide: <a href="docs/guide/audit.md">audit</a></sub></td>
 <td width="50%"><a href="docs/guide/audit.md"><img src="docs/images/audit-trail.png" alt="Audit trail"></a></td>
 </tr>
@@ -144,6 +149,21 @@ uv run obi chat "which devices have the highest CPU?"
 ```
 
 The [command-line tour](docs/guide/cli.md) shows what the rest looks like.
+
+### Rehearse an upgrade in the lab
+
+Once [config backup](docs/guide/config-backup.md) is running, obi can boot virtual copies of your MikroTik
+routers on your own machine, with their real configs and links (`brew install qemu` first):
+
+```bash
+uv run obi lab up hub-gw --neighbors      # hub-gw and every router directly linked to it
+uv run obi lab upgrade hub-gw 7.24.6      # upgrade the copy; lists what changed and what was lost
+uv run obi lab cut 1                      # break a link and watch OSPF reroute
+uv run obi lab status
+uv run obi lab down
+```
+
+The [lab guide](docs/guide/lab.md) covers the rest, including what a virtual router cannot tell you.
 
 Each other feature adds its own config section; its guide lists the keys. `obi --help` and
 `obi <command> --help` describe every command.

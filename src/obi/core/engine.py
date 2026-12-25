@@ -47,7 +47,7 @@ from obi.core.drivers.snmp_profiles import MetricProfile, get_profile
 from obi.core.elevation import ElevationSource
 from obi.core.filter import name_excludes, name_matches
 from obi.core.geo import build_geometry, merge_siklu_links
-from obi.core.inventory import Inventory, InventoryEntry
+from obi.core.inventory import Inventory, InventoryEntry, refresh_versions
 from obi.core.inventory import load as load_inventory
 from obi.core.models import (
     CAPTURE_SUCCESS,
@@ -1078,10 +1078,13 @@ def configs_ingest(
     # git is not safe to run concurrently — record versions sequentially after the concurrent reads.
     configstore.ensure_repo(settings.repo_path)
     known_secrets = _known_secrets(config)
+    versions: dict[str, str] = {}
     for target, result in fetched:
         identity = target.identity or target.address
         if result.content is not None:
             version = configstore.parse_router_version(result.content)
+            if version:
+                versions[target.address] = version
             sha = configstore.record_version(
                 settings.repo_path,
                 identity,
@@ -1118,6 +1121,11 @@ def configs_ingest(
             entry["last_success_at"] = when.isoformat()
         capture_updates[r.identity] = entry
     configstore.record_capture_state(settings.repo_path, capture_updates)
+    # 158: an upgrade need not change the config, so this cannot ride on the commit.
+    try:
+        report.version_changes = refresh_versions(config.inventory_path, versions)
+    except (OSError, ValueError, KeyError) as exc:
+        report.detail = f"inventory versions not updated: {exc}"
     _record_configs_ingest(audit, report, when, reason)
     return report
 
@@ -1172,6 +1180,11 @@ def _record_configs_ingest(
                 "changed": report.changed,
                 "unchanged": report.unchanged,
                 "failed": failed,
+                **(
+                    {"versions": {k: f"{a} -> {b}" for k, (a, b) in report.version_changes.items()}}
+                    if report.version_changes
+                    else {}
+                ),
             },
             detail=report.detail,
         )

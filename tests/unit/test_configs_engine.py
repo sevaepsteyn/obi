@@ -12,6 +12,7 @@ from obi.core.audit import AuditTrail
 from obi.core.config import Config, DiscoveryScope
 from obi.core.drivers.routeros_config import ExportResult
 from obi.core.inventory import Inventory, InventoryEntry
+from obi.core.inventory import load as load_inventory
 from obi.core.inventory import save as save_inventory
 from obi.core.models import CaptureOutcome, DiscoveryState
 from tests.fakes import config_backup_settings
@@ -360,3 +361,39 @@ def test_status_orphan_is_not_stale(tmp_path: Path) -> None:
     assert orphan.stale is False
     assert orphan.note == "not in current roster"
     assert status.totals["stale"] == 0
+
+
+def test_ingest_keeps_inventory_versions_current(tmp_path: Path) -> None:
+    """158: an upgrade that leaves the config alone makes no commit, yet reaches the inventory."""
+
+    config = _config(tmp_path, [("a-gw", "172.25.110.1"), ("b-gw", "172.25.110.2")])
+    inventory = load_inventory(config.inventory_path)
+    assert inventory is not None
+    seen_at = inventory.entries[0].last_seen
+    for entry in inventory.entries:
+        entry.version = "7.15 (stable)"
+    save_inventory(inventory, config.inventory_path)
+
+    def run(version: str) -> engine.ConfigsIngestReport:
+        content = _export("172.25.110.1", version)
+        changed, down = CaptureOutcome.CAPTURED_CHANGED, CaptureOutcome.UNREACHABLE
+        driver = StubDriver(
+            {
+                "172.25.110.1": ExportResult("172.25.110.1", changed, content=content),
+                "172.25.110.2": ExportResult("172.25.110.2", down),
+            }
+        )
+        return engine.configs_ingest(config, audit=_audit(config), driver=driver, now=_W)
+
+    untouched = config.inventory_path.read_bytes()
+    assert run("7.15").version_changes == {}
+    assert config.inventory_path.read_bytes() == untouched
+
+    report = run("7.24.6")
+    assert report.unchanged == 1
+    assert report.version_changes == {"a-gw": ("7.15 (stable)", "7.24.6")}
+    assert _read_audit(config)[-1]["params"]["versions"] == {"a-gw": "7.15 (stable) -> 7.24.6"}
+    after = load_inventory(config.inventory_path)
+    assert after is not None
+    assert [(e.version, e.last_seen) for e in after.entries][0] == ("7.24.6", seen_at)
+    assert after.entries[1].version == "7.15 (stable)"

@@ -479,7 +479,7 @@ class IncidentsSettings:
     ssh_user: str = ""
     db_path: Path = field(default_factory=default_incidents_db_path)
     extra_links: tuple[tuple[str, str], ...] = ()
-    #: Who gets the messages (stage "alongside"). Empty: the watcher's recipient.
+    #: Who gets the messages (from stage "alongside" on). Empty: the watcher's recipient.
     slack_user: str = ""
 
 
@@ -3344,8 +3344,10 @@ def _parse_incidents(raw: object) -> IncidentsSettings | None:
     if not isinstance(raw, dict):
         raise ConfigError("[incidents] must be a table")
     stage = str(raw.get("stage", "silent"))
-    if stage not in ("silent", "alongside"):
-        raise ConfigError(f'[incidents] stage {stage!r} is not one of "silent", "alongside"')
+    if stage not in ("silent", "alongside", "fold"):
+        raise ConfigError(
+            f'[incidents] stage {stage!r} is not one of "silent", "alongside", "fold"'
+        )
     collectors = raw.get("live_collectors", [])
     if not isinstance(collectors, list):
         raise ConfigError("[incidents] live_collectors must be a list of host names")

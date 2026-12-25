@@ -30,6 +30,7 @@ uv run python tests/record_fixtures.py --host <router-ip> --user <user> --name <
 
 - **`src/obi/core/`** — interface-agnostic engine: models, `scope`, `discovery`, `crawl`, `inventory`, `engine`, config, audit, logging. Depends only on the `VendorDriver` contract.
 - **`src/obi/core/drivers/`** — source contracts in `base.py` and their adapters (table below).
+- **`src/obi/core/lab/`** — the [network lab](../guide/lab.md): `topology` (links from the backups' addresses), `convert` (a backup to lab commands), `images` (verified downloads), `wire` (the relay between routers, and its faults), `compare` (before and after an upgrade), `runner` (processes and state). It never imports a device driver, and `tests/contract/test_lab_unreachable.py` keeps it out of chat, MCP and the web.
 - **`src/obi/cli/`** — a thin Typer/Rich CLI adapter over the core (`discover`, `status`, `siklu`, `netbox`, `chat`, `logs`, …).
 - **`src/obi/chat/`** — the read-only conversational agent: a Messages-API tool-use loop (`agent`) whose read-only tools (`tools`) wrap the core, behind an injectable LLM-client seam (`llm`). It is a second interface over the same core and needs the cloud; the `anthropic` SDK is imported lazily so the offline core never pulls it in.
 

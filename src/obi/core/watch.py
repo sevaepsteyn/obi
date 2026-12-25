@@ -768,6 +768,61 @@ def _findings_from_raw(
     return out
 
 
+def _told_incidents(config: Config, *, now: datetime) -> str:
+    """What the operator already has a message about, for the model (feature 156). Often empty."""
+
+    if config.incidents is None or config.incidents.stage != "fold" or config.logs is None:
+        return ""
+    from obi.core.incidents.cover import Cover
+
+    known = Cover.load(config, int(now.timestamp() * 1_000_000)).known(config.logs.tzinfo())
+    if not known:
+        return ""
+    return (
+        "The operator has already received these incidents, each in a thread kept current:\n"
+        + "\n".join(f"- {line}" for line in known)
+        + "\nDo not report again that these places or links went down, flapped or came back, nor "
+        "devices that are only cut off behind them. Do report everything else in the lines below, "
+        "also about the same devices: a fault that is not explained by the outage, or a cause the "
+        "incident does not name.\n\n"
+    )
+
+
+def _fold_findings(
+    config: Config, findings: list[WatchFinding], *, now: datetime
+) -> list[WatchFinding]:
+    """Drop the outage findings an incident already told, recorded there first (feature 156).
+
+    Done before deduplication, so that what is still down after the incident is found again.
+    """
+
+    if config.incidents is None or config.incidents.stage != "fold":
+        return findings
+    from obi.core.incidents.cover import WITHHOLD, Cover
+
+    now_us = int(now.timestamp() * 1_000_000)
+    cover = Cover.load(config, now_us)
+    kept = []
+    for finding in findings:
+        extra = finding.dedup_extra or ""
+        outage = finding.source == "reachability" or (
+            finding.source in ("icmp", "uisp-links") and extra.endswith("down")
+        )
+        if outage:
+            age_us = now_us - int(finding.window_start.timestamp() * 1_000_000)
+            verdict = cover.verdict(finding.device, age_us)
+            if verdict.action == WITHHOLD:
+                try:
+                    cover.record(verdict.incident, now_us, "watcher", [finding.summary])
+                    continue
+                except Exception as exc:  # noqa: BLE001 — not recorded, so not withheld
+                    logging.getLogger("obi").warning(
+                        "withheld finding not recorded", extra={"error": repr(exc)}
+                    )
+        kept.append(finding)
+    return kept
+
+
 def _judge(
     config: Config,
     client: LLMClient,
@@ -854,7 +909,8 @@ def _judge(
             "network file not loaded", extra={"detail": network.warning}
         )
     system = watch_system_prompt(network.text) + facts_block(memory_from_config(config))
-    messages: list[dict[str, Any]] = [{"role": "user", "content": _render_window(entries)}]
+    told = _told_incidents(config, now=now)
+    messages: list[dict[str, Any]] = [{"role": "user", "content": told + _render_window(entries)}]
 
     tokens_in = tokens_out = calls = 0
     raw_findings: list[Any] | None = None
@@ -2734,6 +2790,8 @@ def _run_cycle_scoped(
         + selfcheck_findings
         + skip_findings
     )
+    if not dry_run:
+        findings = _fold_findings(config, findings, now=now)
     for index, finding in enumerate(findings, start=1):
         finding.id = _finding_id(now, finding.device, index)
 

@@ -758,6 +758,9 @@ def configs_ingest_to_dict(report: ConfigsIngestReport) -> dict[str, Any]:
             }
             for r in report.results
         ],
+        "version_changes": {
+            name: {"from": old, "to": new} for name, (old, new) in report.version_changes.items()
+        },
         "detail": report.detail,
     }
 
