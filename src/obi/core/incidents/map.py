@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 
 from obi.core.dash import link_group, pager_sites
 
@@ -38,6 +39,8 @@ class SiteMap:
     sites: frozenset[str]
     links: dict[str, Edge] = field(default_factory=dict)
     gateways: dict[str, set[str]] = field(default_factory=dict)
+    #: Home routers (165): each is a place of its own, reached through one site. Name → that site.
+    homes: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def build(
@@ -47,14 +50,34 @@ class SiteMap:
         home: str,
         extra_sites: Iterable[str] = (),
         extra_links: Iterable[Edge] = (),
+        homes: Iterable[tuple[str, str]] = (),
         excluded: Callable[[str], bool] = _never,
     ) -> SiteMap:
-        """``excluded`` drops devices in maintenance: a link known to be off is not a path."""
+        """``excluded`` drops devices in maintenance: a link known to be off is not a path.
 
-        names = list(names)
-        result = cls(home=home, sites=pager_sites(names, [*extra_sites, home]))
+        ``homes`` pairs a name pattern with the site those routers hang off.
+        """
+
+        names, homes = list(names), list(homes)
+        behind = {
+            name.lower(): site
+            for name in names
+            for pattern, site in reversed(homes)  # the first that matches wins
+            if fnmatchcase(name.lower(), pattern)
+        }
+        result = cls(
+            home=home,
+            sites=pager_sites([n for n in names if n.lower() not in behind], [*extra_sites, home]),
+        )
         for name in names:
             if excluded(name):
+                continue
+            site = behind.get(name.lower())
+            if site is not None:
+                home_router = name.lower()
+                result.homes[home_router] = site
+                result.gateways[home_router] = {home_router}
+                result.links[f"{home_router}~{site}~-"] = (home_router, site)
                 continue
             place = result.locate(name)
             if place is None:
@@ -71,6 +94,8 @@ class SiteMap:
     def locate(self, name: str, host: str | None = None) -> Place | None:
         """Place a name. ``host`` completes a one-ended link name such as ``peer-siteb-60``."""
 
+        if name.lower() in self.homes:
+            return Place(name.lower(), "device", (name.lower(),))
         group = link_group(name, self.sites)
         if group is None and host:
             far = [t for t in _TOKEN.split(name.lower()) if t in self.sites]

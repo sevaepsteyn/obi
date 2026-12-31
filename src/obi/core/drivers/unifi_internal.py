@@ -1,7 +1,8 @@
 """UniFi **internal/controller** event adapter — strictly read-only (Constitution I, IV).
 
 Pulls controller events from the reverse-engineered v2 ``system-log/all`` endpoint (feature 016),
-authenticated by a console-**local** admin account (TOKEN cookie + CSRF). This is an UNDOCUMENTED
+authenticated by a console-**local** admin account (TOKEN cookie + CSRF) or, without one, by the
+``[unifi-network]`` API key (168). This is an UNDOCUMENTED
 API and may change on controller upgrades; obi isolates it here and issues ONLY the three reads
 below — login, ``self/sites``, and ``system-log/all`` — never a state-changing call, even though the
 credential is capable of one (FR-010). The classic ``stat/event`` route was removed in Network
@@ -82,6 +83,7 @@ class UnifiInternalClient:
     def login(self) -> None:
         """POST ``/api/auth/login`` → TOKEN cookie (stored by httpx) + CSRF. Raises on failure."""
 
+        assert self._s.username is not None and self._s.password is not None  # load_config
         try:
             resp = self._http.post(
                 "/api/auth/login",
@@ -100,6 +102,8 @@ class UnifiInternalClient:
         self._csrf = csrf
 
     def _auth_headers(self) -> dict[str, str]:
+        if self._s.api_key is not None:
+            return {"X-API-KEY": self._s.api_key.reveal()}
         return {"X-CSRF-Token": self._csrf} if self._csrf else {}
 
     def _request(
@@ -113,10 +117,11 @@ class UnifiInternalClient:
         target = urlparse(self._s.base_url).netloc or self._s.base_url
         start = time.monotonic()
         try:
-            if self._csrf is None:
+            by_key = self._s.api_key is not None
+            if self._csrf is None and not by_key:
                 self.login()
             resp = self._http.request(method, path, json=json, headers=self._auth_headers())
-            if resp.status_code == 401:
+            if resp.status_code == 401 and not by_key:
                 self.login()  # session expired — re-authenticate once and retry
                 resp = self._http.request(method, path, json=json, headers=self._auth_headers())
             resp.raise_for_status()

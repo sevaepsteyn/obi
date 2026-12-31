@@ -18,7 +18,7 @@ uv run obi demo snapshot --out ~/obi-demo/dataset
 # 1. Curate the chat preview (optional — the demo works without recordings).
 uv run obi demo chats list --since 90d          # your own conversations, rewritten
 uv run obi demo chats show rec-1a2b3c4d          # exactly what would ship
-uv run obi demo chats approve rec-1a2b3c4d       # gate + entity check; pins its hash
+uv run obi demo chats approve rec-1a2b3c4d       # gate + entity check; keeps this exact text
 
 # 2. Build the bundle (render → slices → recordings → assets → budget → gate → rename).
 uv run obi demo export --out ~/obi-demo/bundle
@@ -51,11 +51,14 @@ device names and addresses match the boards. The rewrite clips tool results to
 | `new` | Clean. It can be approved. |
 | `refused` | The leak gate found a real identifier. The reason names only the category (`ip/ip`, `host/…`), never the token. Fix the rewriter or harvest; never weaken the gate. |
 | `needs_review` | The recording names a device or address that is not in the dataset, so it would contradict the boards. |
-| `approved` | Approved, and the fresh rewrite hashes the same. |
-| `stale` | Approved, but the rewrite changed since (new mapping, new code). Re-`show` and re-`approve`. |
+| `approved` | Approved. The saved copy ships, exactly as you approved it. |
+| `stale` | Approved without a usable saved copy (before 169, or the file was edited), and the rewrite differs now. Re-`show` and re-`approve`. |
 
 Approvals live in `$XDG_STATE_HOME/obi/demo/chat-approvals.json` (mode 0600; a group-readable
-file is refused). They are keyed by session and pinned to the sha256 of the rewritten recording.
+file is refused). Each holds the approved text and its sha256, so a later price change or an
+audit-log cleanup changes nothing. The leak gate still runs on that text in every listing and
+export. After a new `obi demo snapshot` with a different window or names, `revoke` and `approve`
+again to get fresh text.
 `obi demo export` ships only `approved` recordings and lists the others as left out. Every approve
 and revoke is audited with the fictional `rec_id` only.
 
@@ -73,7 +76,7 @@ bundle/
   data/api/<route>/<key>.json   # pre-rendered /api answers (key = sha1 of the canonical query)
   data/logs-slice.json, data/audit-slice.json
   data/snapshots/      # the cron snapshot files the boards read
-  data/chat/           # index.json + one rec-….json per approved recording
+  data/chat/           # index.json + one rec-….json per approved recording + the invented wifi chats (169)
   .nojekyll
 ```
 

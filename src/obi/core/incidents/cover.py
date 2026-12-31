@@ -95,7 +95,8 @@ class Cover:
             store.close()
         extra = config.dash.pager.extra_sites if config.dash is not None else ()
         sites = SiteMap.build(
-            names, home=home_site(config), extra_sites=extra, extra_links=settings.extra_links
+            names, home=home_site(config), extra_sites=extra, extra_links=settings.extra_links,
+            homes=settings.homes,
         )
         blind = next((f"blind:{start}" for start, end, _ in periods if end is None), None)
         return cls(True, sites, incidents, told, late, blind, path)
@@ -173,7 +174,7 @@ def speaks_for(incident: Incident, place: Place) -> bool:
     if incident.origin_kind == "link" and place.kind == "link":
         return "~".join(place.sites) == incident.origin
     member = incident.members.get(place.item)
-    listed = incident.origin_kind in ("none", "hub", "internet", "view")
+    listed = incident.origin_kind in ("none", "hub", "homes", "internet", "view")
     return listed and member is not None and member.down
 
 

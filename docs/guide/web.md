@@ -56,7 +56,8 @@ uv run obi web serve     # HTTPS on the LAN (default 8443); prints the URL(s) to
 [web]
 # include_siklu = true       # merge the Siklu e-band hop into the viewers
 # gnis_states = ["NV"]       # opt in to named-peak labels from the USGS GNIS gazetteer
-# voice = true               # false → TALK shows "voice is off"
+# voice = true               # false → CHAT takes typed questions only
+# mcp_token = "…"            # serve obi's read-only tools to Claude at /mcp (see chat.md)
 # ospf_layout_path = "~/.config/obi/ospf-layout.json"   # blessed OSPF layout (see OSPF below)
 
 # Hand-fix a site's ground height in metres (UISP altitudes are mixed-datum):
@@ -91,6 +92,7 @@ Windows drag, resize, snap to half/quarter, minimize and maximize; the arrangeme
 | OSPF | OSPF routing map; `OSPF <router>` opens one router's OSPF detail |
 | PING / TRACE | Live diagnostics from a chosen router |
 | DASH | Status dashboard |
+| INC | [Incidents](./incidents.md), with what nobody has seen yet; the badge in the bar opens it; it can also [notify a phone](./incidents.md) |
 
 **Tables**: click a header to cycle ascending / descending / original (numeric-aware, blanks last; sorting a log tail pauses auto-follow). Drag a boundary to resize (saved per widget; double-click resets).
 
@@ -100,6 +102,7 @@ Windows drag, resize, snap to half/quarter, minimize and maximize; the arrangeme
 
 Monospace boards with a text filter, counts, and data age on the window badge.
 
+- **UNIFI**: access points and switches. With `questions = true` in `[unifi-network]` it also shows each device's clients, traffic, how busy each band is, and the switch port it is on. An offline device keeps the port it was last on. See [vendors.md](./vendors.md#unifi).
 - UISP, LINKS, ROS, SIKLU, UNIFI and NBX read `obi web snapshot` files. If a controller is down, its board keeps the last good snapshot with a growing age.
 - LINKS merges the `uisp-links` and `siklu` snapshots in the browser. If one is missing, the other still renders, the gap is named in the counts line, and the badge shows the OLDER age.
 - WATCH reads the local watch-reports store live.
@@ -121,7 +124,7 @@ Click a ROS row, or type `/ROS <name>` or `/ROS <ip>`, to open that router's win
 
 ### TALK and PING / TRACE
 
-- **TALK**: hold the mic or type and press Enter. The transcript (questions, answers, tool-progress notes) is per session and never saved. Voice is on by default; with a missing STT/TTS dependency or `[web] voice = false` it shows "voice is off", and typing still works. See [voice.md](./voice.md).
+- **TALK**: hold the mic or type and press Enter. The transcript (questions, answers, tool-progress notes) is per session and never saved. Voice is on by default; with a missing STT/TTS dependency or `[web] voice = false` the mic is off and typing still works. Chat itself needs a `[chat]` API key and a device inventory. See [voice.md](./voice.md).
 - **PING / TRACE**: pick a source router, type a destination, and obi runs ping or traceroute **from that router** using the read-only `routeros_ping` / `routeros_traceroute` tools, audited with source `web`. On by default. See [routeros.md](./routeros.md).
 
 ### OSPF (routing map)

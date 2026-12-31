@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from datetime import datetime, tzinfo
 
 from obi.core.dash import Board
@@ -47,11 +47,23 @@ def describe_origin(incident: Incident) -> str:
         return f"{name} is unreachable"
     if kind == "hub":
         return f"several links at {name} are down"
+    if kind == "homes":
+        count = sum(m.backbone for m in incident.members.values())
+        return f"{count} home routers behind {name} are down"
     if kind == "internet":
         return "the internet is down; the local network is not"
     if kind == "view":
         return f"obi's own connection at {name} is down"
     return "several failures, no single origin"
+
+
+def list_places(names: Collection[str]) -> str:
+    """Sites by name; home routers (the only places with a hyphen) as a number when many."""
+
+    homes = [n for n in names if "-" in n]
+    if len(homes) <= 3:
+        return ", ".join(names)
+    return ", ".join([*(n for n in names if "-" not in n), f"{len(homes)} home routers"])
 
 
 def _when(us: int | None, tz: tzinfo) -> str:
@@ -66,7 +78,7 @@ def describe(incident: Incident, tz: tzinfo) -> str:
     text = f"{incident.id}  {_when(incident.began_us, tz)} to {_when(end, tz)}{took}  "
     text += describe_origin(incident)
     if incident.behind:
-        text += f"; behind it: {', '.join(incident.behind)}"
+        text += f"; behind it: {list_places(incident.behind)}"
     if incident.reopens:
         text += f"; came back and failed again {len(incident.reopens)}x"
     if incident.cause:

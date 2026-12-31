@@ -1010,6 +1010,111 @@ def siklu_vendor_links(
     )
 
 
+@unifi_app.command("detail")
+def unifi_detail_command(
+    name: Annotated[
+        str | None, typer.Argument(help="Only devices whose name contains this.")
+    ] = None,
+    json_output: Annotated[
+        bool, typer.Option("--json", help="Emit machine-readable JSON instead of text.")
+    ] = False,
+    scope: Annotated[
+        Path | None,
+        typer.Option("--scope", help="Path to the config/scope file (default: XDG config)."),
+    ] = None,
+) -> None:
+    """Show traffic, wifi client counts, radios and switch ports, live (feature 167).
+
+    An offline device shows the switch port it was last on. For the clients: `obi unifi query`.
+    """
+
+    import json
+
+    from obi.core.audit import AuditTrail
+    from obi.core.drivers.unifi_detail import UnifiDetailReader, render_detail
+    from obi.core.engine import unifi_detail
+    from obi.core.models import SourceOutcome
+
+    err = Console(stderr=True)
+    try:
+        config = load_config(scope or default_config_path())
+    except ConfigError as exc:
+        err.print(f"[red]config error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=2) from exc
+    settings = config.unifi_network
+    if settings is None:
+        err.print("[red]unifi not configured:[/red] add a \\[unifi-network] section")
+        raise typer.Exit(code=2)
+    with _audit_capture(config, "cli:unifi-detail"):
+        report = unifi_detail(
+            UnifiDetailReader(settings),
+            audit=AuditTrail(config.audit_path),
+            console=settings.base_url,
+            name_filter=name or settings.name_filter,
+            timeout=settings.timeout,
+        )
+    if report.outcome is not SourceOutcome.REACHABLE:
+        typer.echo(f"UniFi console {report.outcome.value}: {report.detail}", err=True)
+        raise typer.Exit(code=1)
+    if json_output:
+        typer.echo(json.dumps({"partial": report.detail, "devices": report.to_dicts()}, indent=2))
+    else:
+        typer.echo(render_detail(report) or "No UniFi devices matched.")
+
+
+@unifi_app.command("query")
+def unifi_query_command(
+    kind: Annotated[
+        str,
+        typer.Argument(
+            help="clients, past_clients, radio_history, connection_problems, events, networks "
+            "or neighbours."
+        ),
+    ],
+    contains: Annotated[
+        str, typer.Argument(help="Only lines with this text: a client, an access point, a wifi.")
+    ] = "",
+    hours: Annotated[float, typer.Option("--hours", help="Length of the window.")] = 24.0,
+    hours_ago: Annotated[
+        float, typer.Option("--hours-ago", help="How long ago the window ends.")
+    ] = 0.0,
+    limit: Annotated[int, typer.Option("--limit", help="Lines per site, at most 200.")] = 50,
+    scope: Annotated[
+        Path | None,
+        typer.Option("--scope", help="Path to the config/scope file (default: XDG config)."),
+    ] = None,
+) -> None:
+    """Ask the UniFi controller about clients, history, events and the air (feature 167)."""
+
+    from datetime import UTC
+
+    from obi.core.audit import AuditTrail
+    from obi.core.engine import unifi_query
+    from obi.core.models import SourceOutcome
+
+    err = Console(stderr=True)
+    try:
+        config = load_config(scope or default_config_path())
+    except ConfigError as exc:
+        err.print(f"[red]config error:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=2) from exc
+    if config.unifi_network is None:
+        err.print("[red]unifi not configured:[/red] add a \\[unifi-network] section")
+        raise typer.Exit(code=2)
+    with _audit_capture(config, "cli:unifi-query"):
+        report = unifi_query(
+            config.unifi_network, kind, audit=AuditTrail(config.audit_path),
+            tz=config.logs.tzinfo() if config.logs else UTC, contains=contains, hours=hours,
+            hours_ago=hours_ago, limit=limit,
+        )  # fmt: skip
+    if report.outcome is not SourceOutcome.REACHABLE:
+        typer.echo(f"UniFi console {report.outcome.value}: {report.detail}", err=True)
+        raise typer.Exit(code=1)
+    if report.detail:
+        typer.echo(report.detail, err=True)
+    typer.echo("\n".join(report.lines) or "Nothing matched.")
+
+
 @unifi_app.command("sm")
 def unifi_sm(
     json_output: Annotated[
@@ -3183,7 +3288,16 @@ def dash_tui(
     from obi.cli import dash_tui as tui
     from obi.core.config import default_dash_state_dir
 
-    tui.run(config.dash.state_dir if config.dash is not None else default_dash_state_dir(), console)
+    desk = None
+    if config.incidents is not None:
+        from datetime import UTC
+
+        from obi.core.incidents.inbox import Desk
+        from obi.core.incidents.service import incidents_db
+
+        desk = Desk(incidents_db(config), config.logs.tzinfo() if config.logs else UTC)
+    state_dir = config.dash.state_dir if config.dash is not None else default_dash_state_dir()
+    tui.run(state_dir, console, desk=desk)
 
 
 page_app = typer.Typer(
@@ -3580,8 +3694,10 @@ def _build_voice_web_app(
     The one engine behind every browser voice surface. 024/032 kept two hosting commands
     from drifting by sharing this builder; 033 finished the job — the only consumer left is
     ``obi web serve`` (voice mounts by default since 048), hosting BOTH viewer versions'
-    push-to-talk on one origin. Raises ``typer.Exit`` on an unbuildable engine (no key/inventory/
-    STT deps); ``web serve`` catches it and degrades to a static+tools server (048).
+    push-to-talk on one origin. Raises ``typer.Exit`` when there is nothing to chat with (no key or
+    inventory); ``web serve`` catches it and degrades to a static+tools server (048). Speech is
+    optional (161): with ``[web] voice = false``, or a speech stack that cannot load, the engine
+    comes back text-only (``transcriber`` is ``None``) and typed questions still work.
     """
 
     from dataclasses import replace as _replace
@@ -3590,7 +3706,6 @@ def _build_voice_web_app(
     from obi.core import inventory as inv
     from obi.core.llm import ChatUnavailable
     from obi.core.prompt import VOICE_SYSTEM_ADDENDUM
-    from obi.voice.errors import VoiceUnavailable
     from obi.voice.session import ensure_model_available
     from obi.voice.stt import MlxWhisperTranscriber
     from obi.voice.tts import render
@@ -3617,24 +3732,39 @@ def _build_voice_web_app(
     def _input(prompt: str = "") -> str:
         return console.input(prompt)
 
-    try:
-        # FR-014 (024): the one-time model disclosure + eager fetch happens NOW, never mid-turn.
-        if not ensure_model_available(config.voice, console, _input):
-            raise typer.Exit(code=0)
-        transcriber = MlxWhisperTranscriber(
-            config.voice.stt_model, rms_threshold=config.voice.rms_threshold
-        )
-    except VoiceUnavailable as exc:
-        err.print(f"[red]{label} unavailable:[/red] {exc}")
-        raise typer.Exit(code=3) from exc
+    transcriber = None
+    if config.web.voice:
+        try:
+            # FR-014 (024): the one-time model disclosure + eager fetch happens NOW, never mid-turn.
+            if ensure_model_available(config.voice, console, _input):
+                transcriber = MlxWhisperTranscriber(
+                    config.voice.stt_model, rms_threshold=config.voice.rms_threshold
+                )
+            else:
+                err.print("[yellow]voice is off:[/yellow] the speech model was not downloaded.")
+        except EOFError:  # a supervised service has nobody to answer the download question
+            err.print(
+                f"[yellow]{label} unavailable:[/yellow] the speech model is not downloaded yet; "
+                "run `obi voice talk` once in a terminal, then restart. Typed chat still works."
+            )
+        except Exception as exc:  # noqa: BLE001 - speech is optional; typed chat must survive it
+            err.print(
+                f"[yellow]{label} unavailable:[/yellow] {escape(str(exc))}. "
+                "Typed chat still works."
+            )
 
     # The spoken-style addendum is applied exactly once, at service level (023 research R5);
-    # per-conversation actors are applied per turn in the engine.
+    # per-conversation actors are applied per turn in the engine. A text-only server skips it:
+    # nothing it answers is ever read aloud (161).
     voice_settings = config.voice
     from obi.core.audit import recorder_from_config
 
     return VoiceWebApp(
-        runtime=_replace(runtime, system=runtime.system + VOICE_SYSTEM_ADDENDUM),
+        runtime=(
+            _replace(runtime, system=runtime.system + VOICE_SYSTEM_ADDENDUM)
+            if transcriber is not None
+            else runtime
+        ),
         settings=voice_settings,
         transcriber=transcriber,
         render=lambda text: render(
@@ -3651,6 +3781,11 @@ _VOICE_CLOUD_DISCLOSURE = (
     "results obi looks up are sent to it; your credentials are not. Speech is captured in "
     "the browser, crosses only your LAN, and is transcribed and synthesized on this Mac — "
     "never retained, never sent to a cloud speech service.[/dim]"
+)
+
+_TEXT_CLOUD_DISCLOSURE = (
+    "[dim]obi chat uses a cloud reasoning model. Typed questions and the read-only results obi "
+    "looks up are sent to it; your credentials are not.[/dim]"
 )
 
 
@@ -3752,6 +3887,16 @@ def _liveness_line(spec: ServiceSpec, state: LaunchdState, config: Config) -> st
     from obi.core import service as svc
 
     if spec.kind is svc.ServiceKind.WEB:
+        port = config.web.port
+        # 159: another instance may hold the port, and would answer this one's health check
+        if (
+            spec.headless
+            and (state.pid is None or not svc.listens_on(state.pid, port))
+            and svc.port_answers(config.web.bind, port)
+        ):
+            return (
+                f"liveness: [red]port {port} is in use by another program[/red] — set \\[web] port"
+            )
         if not state.running:
             return "liveness: [dim]not running[/dim]"
         live = svc.probe_web(config.web.bind, config.web.port)
@@ -3796,6 +3941,77 @@ def _svc_require_macos(err: Console) -> None:
         raise typer.Exit(code=1) from exc
 
 
+def _svc_spec(name: str, config: Config, err: Console) -> ServiceSpec:
+    """The service as this instance's config names it. Headless ones are never run by root."""
+
+    import os
+
+    from obi.core import service as svc
+
+    try:
+        spec = svc.spec_for(name, config.service)
+    except svc.ServiceError as exc:
+        err.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=2) from exc
+    if spec.headless and os.geteuid() == 0:
+        err.print(
+            "[red]run this as the instance's own account, without sudo[/red] — obi prints the "
+            "commands that need an administrator."
+        )
+        raise typer.Exit(code=1)
+    return spec
+
+
+def _print_admin_commands(console: Console, commands: list[str]) -> None:
+    for command in commands:
+        console.print(f"  {command}", markup=False, highlight=False, soft_wrap=True)
+
+
+def _svc_start_headless(spec: ServiceSpec, config: Config, obi_exec: Path) -> None:
+    from obi.core import service as svc
+
+    console = Console()
+    err = Console(stderr=True)
+    try:
+        plan = svc.plan_headless(
+            spec,
+            obi_exec=obi_exec,
+            environment=config.service.environment,
+            workdir=svc.primary_workdir(obi_exec),
+        )
+    except (svc.ServiceError, OSError) as exc:
+        _svc_audit(config, "service_start", spec.label, ok=False, params={"error": str(exc)})
+        err.print(f"[red]start failed:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    if not plan.commands:
+        _svc_audit(config, "service_start", spec.label, ok=True, params={"headless": True})
+        console.print(_daemon_headline(spec, plan.state))
+        console.print("  installed; starts at boot, no login needed")
+        console.print(f"  logs:   {spec.log_path}  (obi {spec.name} logs)")
+        return
+
+    _svc_audit(config, "service_prepare", spec.label, ok=True, params={"commands": plan.commands})
+    console.print(
+        f"obi {spec.name}: [yellow]an administrator has to finish this[/yellow], once. "
+        "From an administrator's account:"
+    )
+    console.print()
+    _print_admin_commands(console, plan.commands)
+    console.print()
+    console.print(f"Then check it here with `obi {spec.name} start`.")
+    if (
+        spec.kind is svc.ServiceKind.WEB
+        and not plan.state.running
+        and svc.port_answers(config.web.bind, config.web.port)
+    ):
+        err.print(
+            f"[yellow]warning:[/yellow] port {config.web.port} is already in use on this Mac. "
+            "If that is another instance, set \\[web] port first."
+        )
+    raise typer.Exit(code=1)
+
+
 def _svc_start(
     name: str, scope: Path | None, login: bool | None, exec_override: Path | None
 ) -> None:
@@ -3812,7 +4028,10 @@ def _svc_start(
         err.print(f"[red]config error:[/red] {escape(str(exc))}")
         raise typer.Exit(code=2) from exc
 
-    spec = svc.spec_for(name)
+    spec = _svc_spec(name, config, err)
+    if spec.headless and login is False:
+        err.print("[red]--no-login does not apply:[/red] a headless service starts at boot.")
+        raise typer.Exit(code=2)
     if exec_override is not None:
         obi_exec = exec_override
     else:
@@ -3833,6 +4052,10 @@ def _svc_start(
                 f"[yellow]warning:[/yellow] a non-launchd `obi slack` is already running "
                 f"(pid {pids}) — stop it (`kill {strays[0]}`) so you don't run two listeners."
             )
+
+    if spec.headless:
+        _svc_start_headless(spec, config, obi_exec)
+        return
 
     try:
         state = svc.install(
@@ -3864,11 +4087,22 @@ def _svc_stop(name: str, scope: Path | None) -> None:
     err = Console(stderr=True)
     _svc_require_macos(err)
     config = _config_or_default(scope or default_config_path())
-    spec = svc.spec_for(name)
+    spec = _svc_spec(name, config, err)
     state = svc.service_state(spec)
     if not state.loaded and not state.installed:
         console.print(f"obi {name}: [dim]not installed[/dim] (nothing to stop)")
         return
+    if spec.headless:
+        _svc_audit(
+            config, "service_stop", spec.label, ok=False, params={"error": "needs an administrator"}
+        )
+        console.print(
+            f"obi {name}: [yellow]not stopped[/yellow] — launchd restarts it, so stopping it for "
+            "good needs an administrator:"
+        )
+        console.print()
+        _print_admin_commands(console, svc.headless_removal(spec, state))
+        raise typer.Exit(code=1)
     try:
         svc.uninstall(spec)
     except svc.ServiceError as exc:
@@ -3890,7 +4124,7 @@ def _svc_restart(name: str, scope: Path | None) -> None:
     err = Console(stderr=True)
     _svc_require_macos(err)
     config = _config_or_default(scope or default_config_path())
-    spec = svc.spec_for(name)
+    spec = _svc_spec(name, config, err)
     try:
         state = svc.restart(spec)
     except svc.ServiceError as exc:
@@ -3907,18 +4141,25 @@ def _svc_status(name: str, scope: Path | None) -> None:
     setup_logging()
     console = Console()
     config = _config_or_default(scope or default_config_path())
-    spec = svc.spec_for(name)
+    spec = _svc_spec(name, config, Console(stderr=True))
     state = svc.service_state(spec)
     console.print(_daemon_headline(spec, state))
     console.print("  " + _liveness_line(spec, state, config))
     console.print(f"  plist:  {spec.plist_path}")
     console.print(f"  logs:   {spec.log_path}")
-    for other in svc.all_specs():
+    if spec.headless:
+        console.print("  form:   headless (runs from boot, no login needed)")
+        gone = svc.missing_program(spec)
+        if gone is not None:
+            console.print(f"  [red]the installed command no longer exists:[/red] {gone}")
+        if not state.loaded:
+            console.print(f"  `obi {name} start` shows how to install it")
+    for other in svc.all_specs(config.service):
         if other.name != name:
             console.print()
             console.print(_daemon_headline(other, svc.service_state(other)))
     console.print()
-    _print_collectors(console, svc.collector_health())
+    _print_collectors(console, svc.collector_health(names=config.service.collectors))
 
 
 def _svc_logs(name: str, lines: int, follow: bool) -> None:
@@ -4002,7 +4243,7 @@ def slack_run(
     from obi.core.llm import ChatUnavailable
     from obi.core.service import Heartbeat, service_state, slack_spec
 
-    spec = slack_spec()
+    spec = slack_spec(config.service)
     # 081: warn if a supervised instance is already loaded (two listeners double every answer) —
     # but NOT when we are that launchd instance ourselves (launchd sets XPC_SERVICE_NAME = label).
     if os.environ.get("XPC_SERVICE_NAME") != spec.label:
@@ -4204,7 +4445,7 @@ def radio_run(
     from obi.radio.capture import SounddeviceSource
     from obi.radio.runner import RadioRunner, acquire_station_lock
 
-    spec = radio_spec()
+    spec = radio_spec(config.service)
     if os.environ.get("XPC_SERVICE_NAME") != spec.label:
         try:
             if service_state(spec).loaded:
@@ -4629,7 +4870,7 @@ def radio_say(
 
     from obi.core import service as svc
 
-    state = svc.service_state(svc.spec_for("radio"))
+    state = svc.service_state(svc.spec_for("radio", config.service))
     if not state.loaded:
         err.print(
             "[red]the station is not running — nothing would transmit.[/red]\n"
@@ -4742,7 +4983,7 @@ def radio_call(
 
     from obi.core import service as svc
 
-    state = svc.service_state(svc.spec_for("radio"))
+    state = svc.service_state(svc.spec_for("radio", config.service))
     if not state.loaded:
         err.print(
             "[red]the station is not running — nobody would be hailed.[/red]\n"
@@ -6104,9 +6345,10 @@ def web_serve_cmd(
     run a live ping/traceroute FROM a chosen router, read-only) and — mounted by default (048;
     the old `--voice` flag was removed) — the 024 talk engine, so any browser or the headset can
     hold-to-talk to obi (features 032/033; local STT/TTS, read-only tools, one shared
-    certificate). Voice can be turned off with `[web] voice = false`; a voice build failure
-    degrades to a static+tools server rather than aborting startup. Viewer data stays fresh via
-    the `obi web export` cron (both versions re-read it every 5 minutes). Ctrl-C stops it.
+    certificate). Voice can be turned off with `[web] voice = false`; without voice, typed
+    chat still works. A chat build failure degrades to a static+tools server rather than
+    aborting. Viewer data stays fresh via the `obi web export` cron (both versions re-read it
+    every 5 minutes). Ctrl-C stops it.
     """
 
     setup_logging()
@@ -6126,20 +6368,20 @@ def web_serve_cmd(
     export_path = (export or config.web.export_path).expanduser()
     serve_bind = bind if bind is not None else config.web.bind
     serve_port = port if port is not None else config.web.port
-    # 048: voice is on by default (the --voice flag was removed); [web] voice = false opts out.
-    voice_enabled = config.web.voice
 
     console = Console()
+    # 048: voice is on by default; [web] voice = false opts out of speech, not of typed chat (161).
     voice_web_app = None
-    if voice_enabled:
-        try:
-            voice_web_app = _build_voice_web_app(config, console, err, label="web voice")
-        except Exception as exc:  # noqa: BLE001 - voice must never abort a static+tools serve (048)
-            voice_web_app = None
-            err.print(
-                f"[yellow]voice unavailable:[/yellow] {exc} — serving the workspace, viewers, "
-                "and net tools without it (set `[web] voice = false` to silence this)."
-            )
+    try:
+        voice_web_app = _build_voice_web_app(config, console, err, label="web voice")
+    except Exception as exc:  # noqa: BLE001 - chat must never abort a static+tools serve (048)
+        # A typer.Exit already printed its reason, and its text is only an exit code.
+        reason = "" if isinstance(exc, typer.Exit) else f" {escape(str(exc))}"
+        err.print(
+            f"[yellow]chat unavailable:[/yellow]{reason} serving the workspace, viewers, "
+            "and net tools without it."
+        )
+    speech = voice_web_app is not None and voice_web_app.transcriber is not None
     if export_path.exists():
         try:
             generated = json_module.loads(export_path.read_text(encoding="utf-8")).get(
@@ -6174,11 +6416,14 @@ def web_serve_cmd(
             radio_settings=config.radio,
             dash_settings=config.dash,
             password=config.web.password,
+            mcp_token=config.web.mcp_token,
         )
     except (RuntimeError, OSError) as exc:
         err.print(f"[red]web serve failed:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
+    if config.web.mcp_token is not None:
+        console.print("MCP is mounted at /mcp for clients with the \\[web] mcp_token.")
     if config.web.password is None:
         console.print(
             "[yellow]no \\[web] password set[/yellow] — anyone who can reach this server can open "
@@ -6193,10 +6438,17 @@ def web_serve_cmd(
             outcome=AuditOutcome.OK,
             # 048: record whether voice ACTUALLY mounted (it can be on-by-default but fail to
             # build), not just the intent — the disclosure below gates on the same truth.
-            params={"export_path": str(export_path), "voice": voice_web_app is not None},
+            params={
+                "export_path": str(export_path),
+                "voice": speech,
+                "chat": voice_web_app is not None,
+            },
         )
     )
-    if voice_web_app is not None:
+    if voice_web_app is not None and not speech:
+        console.print(_TEXT_CLOUD_DISCLOSURE)
+        console.print("chat is mounted for typed questions only — voice is off.")
+    if speech:
         console.print(_VOICE_CLOUD_DISCLOSURE)
         console.print(
             "voice is mounted on this origin — hold grip in the headset, or hold the talk "
@@ -8090,6 +8342,85 @@ def incidents_list(
     typer.echo("\n".join([*lines, *history.render_blind(blind, tz)]))
 
 
+@incidents_app.command("inbox")
+def incidents_inbox(
+    seen: Annotated[
+        bool, typer.Option("--seen", help="Mark everything listed as seen, for everyone.")
+    ] = False,
+    scope: Annotated[Path | None, _SCOPE_OPT] = None,
+) -> None:
+    """List what is down and what nobody has seen yet, as in the INC window."""
+
+    from datetime import UTC, datetime
+
+    from obi.core.incidents import inbox as box
+    from obi.core.incidents import render
+    from obi.core.incidents.service import incidents_db
+
+    config = _incidents_config(scope)
+    desk = box.Desk(incidents_db(config), config.logs.tzinfo() if config.logs else UTC)
+    now_us = int(datetime.now(UTC).timestamp() * 1e6)
+    found = desk.read(now_us)
+    if found is None:
+        typer.echo("nothing recorded yet: obi incidents start", err=True)
+        raise typer.Exit(code=0)
+    if found.warning:
+        typer.echo(found.warning, err=True)
+    listed = [e for e in found.entries if e.down or e.new]
+    for entry in listed:
+        typer.echo(f"{entry.id}  {entry.headline}{'  [new]' if entry.new else ''}")
+        for line in entry.details:
+            typer.echo(f"    {line}")
+        for item in entry.news:
+            if item.new:
+                typer.echo(f"    {render.when(item.at_us, desk.tz)}  {item.text}")
+    if not listed:
+        typer.echo("Nothing is down and nothing is new.")
+    if seen:
+        desk.mark({e.id: e.last for e in listed}, now_us)
+
+
+@incidents_app.command("devices")
+def incidents_devices(
+    remove: Annotated[
+        str | None, typer.Option("--remove", help="Stop telling the device with this id.")
+    ] = None,
+    test: Annotated[
+        bool, typer.Option("--test", help="Have the service greet every device now.")
+    ] = False,
+    scope: Annotated[Path | None, _SCOPE_OPT] = None,
+) -> None:
+    """List the phones and browsers that get push notifications."""
+
+    from datetime import UTC
+
+    from obi.core.incidents import render
+    from obi.core.incidents.service import incidents_db
+    from obi.core.incidents.store import IncidentStore
+
+    config = _incidents_config(scope)
+    assert config.incidents is not None
+    if not config.incidents.push_contact:
+        typer.echo("push is off: add [incidents.push] to the config", err=True)
+        raise typer.Exit(code=2)
+    tz = config.logs.tzinfo() if config.logs else UTC
+    store = IncidentStore(incidents_db(config))
+    try:
+        if remove and not store.remove_device(remove):
+            typer.echo(f"no device {remove}", err=True)
+            raise typer.Exit(code=1)
+        if test:
+            store.greet_devices()
+        for d in store.devices():
+            told = f"last told {render.when(d.told_us, tz)}" if d.told_us else "not told yet"
+            trouble = f"; failing: {d.error}" if d.error else ""
+            typer.echo(f"{d.id}  {d.label}  since {render.when(d.added_us, tz)}, {told}{trouble}")
+        if not store.devices():
+            typer.echo("No devices. Turn push on in the INC window of the web workspace.")
+    finally:
+        store.close()
+
+
 @incidents_app.command("show")
 def incidents_show(
     name: Annotated[str, typer.Argument(help="An incident id, such as INC-0042.")],
@@ -8175,6 +8506,7 @@ def incidents_replay(
         history.fleet_names(board),
         home=site,
         extra_sites=config.dash.pager.extra_sites if config.dash.pager else (),
+        homes=config.incidents.homes if config.incidents else (),
         excluded=lambda name: active.link(name) is not None,
     )
     allowed = history.allowed_by(active, config.uisp.ignore_names if config.uisp else ())
@@ -8537,7 +8869,7 @@ chats_app = typer.Typer(
     help=(
         "Curate the chat preview (feature 136): list the operator's own past conversations, "
         "show one exactly as it would ship, approve or revoke it. Only approved, gate-clean "
-        "recordings whose rewrite is unchanged enter the bundle."
+        "recordings enter the bundle, exactly as approved."
     ),
     no_args_is_help=True,
 )
@@ -8695,7 +9027,7 @@ def demo_chats_approve_command(
     config_path: Annotated[Path | None, _CHATS_CONFIG] = None,
     dataset: Annotated[Path | None, _CHATS_DATASET] = None,
 ) -> None:
-    """Re-run rewrite + gate + entity check; pin the recording's hash only if clean."""
+    """Re-run gate + entity check; keep this exact text for the demo only if clean."""
 
     from obi.core.demo import LeakGateError
     from obi.core.demo.chats import approve

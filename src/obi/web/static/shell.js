@@ -25,6 +25,7 @@ import {
   widgetByMnemonic,
   widgetQueryRank,
 } from './registry.js';
+import { watchIncidents } from './incidents.js';
 import { CONTEXT_PROP, inertClone, isTypingTarget } from './kit.js';
 import { createWindowManager } from './wm.js';
 
@@ -239,6 +240,7 @@ async function bootWorkspace() {
       <input id="cmd" type="text" autocomplete="off" spellcheck="false"
              placeholder="type a mnemonic (MAP, CHAT, XR) — press / to focus" />
       <span class="seg" id="clock"></span>
+      <button id="inc" type="button" title="open the incident list" hidden></button>
       <span id="conn" title="whether this browser reached the obi server on its last probe — not a freshness signal; each widget wears its own age"></span>
     </footer>`;
 
@@ -562,6 +564,8 @@ async function bootWorkspace() {
       conn.className = 'failing';
     }
   }
+
+  watchIncidents({ button: document.getElementById('inc'), onOpen: () => open('inc') });
 
   tickClock();
   setInterval(tickClock, 1000);

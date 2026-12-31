@@ -30,7 +30,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from obi.core.audit import record_event
-from obi.core.config import Config, DashInternetLink, DashSettings, duration_to_seconds
+from obi.core.config import (
+    Config,
+    DashInternetLink,
+    DashSettings,
+    ServiceSettings,
+    duration_to_seconds,
+)
 from obi.core.icmpstore import DeviceState
 from obi.core.maintenance import Maintenance, MaintenanceSummary
 
@@ -1349,10 +1355,10 @@ def judge_slack_listener(liveness: SlackLiveness, *, loaded: bool) -> PipelineFe
     return feed("yellow", f"no heartbeat for {_fmt_duration(age)}")
 
 
-def _slack_listener_loaded() -> bool:
+def _slack_listener_loaded(settings: ServiceSettings | None = None) -> bool:
     from obi.core import service
 
-    return service.service_state(service.slack_spec()).loaded
+    return service.service_state(service.slack_spec(settings)).loaded
 
 
 def _slack_listener_feed(
@@ -1430,7 +1436,7 @@ def collect_pipeline_feeds(
     from obi.core.config import default_config_repo_dir
 
     feeds: list[PipelineFeed] = []
-    for health in service.collector_health(now=now_us / 1_000_000):
+    for health in service.collector_health(now=now_us / 1_000_000, names=config.service.collectors):
         feeds.append(
             PipelineFeed(
                 name=health.name,
@@ -1480,7 +1486,12 @@ def collect_pipeline_feeds(
 
     # 141: the Slack listener — the one daemon nothing else watches (32 silent days, 2026-11).
     if config.slack is not None:
-        feeds.append(_slack_listener_feed(now_s=now_us / 1_000_000))
+        feeds.append(
+            _slack_listener_feed(
+                now_s=now_us / 1_000_000,
+                loaded_check=lambda: _slack_listener_loaded(config.service),
+            )
+        )
 
     if config.incidents is not None:
         beacon = service.read_heartbeat(service.incidents_spec().heartbeat_path)

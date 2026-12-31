@@ -47,10 +47,11 @@ def test_registry_has_the_expected_widgets() -> None:
     # 095: DASH (the status board) appended. 096: HEALTH (id hlt, fleet health) after CONF.
     assert [e["id"] for e in entries] == [
         "map", "talk", "logs", "uisp", "links", "ros", "sik", "unifi", "nbx", "watch",
-        "met", "cfg", "hlt", "radio", "audit", "xr", "ping", "trace", "ospf", "dash"]
+        "met", "cfg", "hlt", "radio", "audit", "xr", "ping", "trace", "ospf", "dash", "inc"]
     assert [e["mnemonic"] for e in entries] == [
         "MAP", "CHAT", "LOGS", "UISP", "LINKS", "ROS", "SIKLU", "UNIFI", "NBX", "WATCH",
-        "METRICS", "CONF", "HEALTH", "RADIO", "AUDIT", "XR", "PING", "TRACE", "OSPF", "DASH"]
+        "METRICS", "CONF", "HEALTH", "RADIO", "AUDIT", "XR", "PING", "TRACE", "OSPF", "DASH",
+        "INC"]
     ids = {e["id"] for e in entries}
     assert "inv" not in ids and "stat" not in ids  # retired / renamed (047)
 
@@ -365,13 +366,14 @@ def test_the_sanctioned_localstorage_owners_are_the_only_users_in_the_bundle() -
     046 adds kit.js (per-widget-kind column widths under obi-web-cols:<id>,
     specs/046-web-table-polish/contracts/kit-table-polish.md) — widgets persist through the
     kit's persist option, never touching storage directly. 052 adds widgets/ospf.js (dragged
-    node positions under obi-ospf-positions-v1, the 4th sanctioned owner)."""
+    node positions under obi-ospf-positions-v1, the 4th sanctioned owner).
+    164 adds incidents.js (whether this browser sounds alerts: one key)."""
 
     for asset in STATIC_DIR.glob("**/*"):
         if asset.suffix not in (".js", ".html") or "vendor" in asset.parts:
             continue
         source = asset.read_text(encoding="utf-8")
-        if asset.name not in ("shell.js", "bands.js", "kit.js", "ospf.js"):
+        if asset.name not in ("shell.js", "bands.js", "kit.js", "ospf.js", "incidents.js"):
             assert "localStorage" not in source, asset.name
 
 

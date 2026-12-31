@@ -201,6 +201,16 @@ export const WIDGETS = [
     minSize: [340, 260],
     render: 'dom',
   },
+  {
+    // 164: the incident inbox. The bar's badge opens it.
+    id: 'inc',
+    mnemonic: 'INC',
+    title: 'incidents',
+    module: './widgets/inc.js',
+    defaultSize: [820, 420],
+    minSize: [420, 220],
+    render: 'dom',
+  },
 ];
 
 export function widgetById(id) {

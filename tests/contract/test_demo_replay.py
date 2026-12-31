@@ -57,6 +57,16 @@ def test_next_and_replay_move_across_recordings(out: dict[str, Any]) -> None:
     assert (out["afterNext"], out["afterWrap"], out["afterReplay"]) == (1, 0, 0)
 
 
+def test_next_during_an_answer_shows_only_the_new_recording(out: dict[str, Any]) -> None:
+    assert out["midIndex"] == 1
+    states = [s for s, _ in out["midTurn"]]
+    assert states.count("reset") == 1
+    after = out["midTurn"][states.index("reset") + 1 :]
+    assert [s for s, _ in after] == ["submitting", "thinking", "speaking", "answered"]
+    assert after[1][1] == "cpu on core-gw-1?" and after[2][1] == "7%."
+    assert "All **20** links are up." not in [d for _, d in out["midTurn"]]
+
+
 def test_report_and_reveal_render(out: dict[str, Any]) -> None:
     assert "uisp_links" in out["reportHtml"]
     assert out["revealed"] == "All 20 links are up."

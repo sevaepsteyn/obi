@@ -8,8 +8,9 @@ The demo's chat window replays REAL past obi conversations, but only:
   times match the fictional dataset. Tool results are clipped, and prompts and system text never
   appear;
 * each one passing 134's leak gate on its own (refused ⇒ approval impossible);
-* each one approved by the operator, PINNED to the sha256 of the exact rewritten text. If a
-  later rewrite differs (the mapping grew), it ships nothing until it is re-approved.
+* each one approved by the operator. The approval keeps the exact rewritten text, pinned to its
+  sha256, and that copy is what ships: a price change or audit-log cleanup cannot alter or drop
+  it (169). Every listing and export runs the leak gate on the copy again.
 
 Conversations are reconstructed from the live ``audit.db``, read-only: ``human_message``
 in/out with the ``tool_call`` rows between them, plus the model name and usage from
@@ -425,11 +426,35 @@ class Listing:
     status: str  # new | refused | needs_review | approved | stale
 
 
+def saved_copy(approval: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The text the operator approved, or None: approved before copies were kept, or altered."""
+
+    copy: dict[str, Any] | None = (approval or {}).get("recording")
+    if approval is None or copy is None or recording_hash(copy) != approval.get("sha256"):
+        return None
+    return copy
+
+
+def _from_copy(session_id: str, approval: dict[str, Any], copy: dict[str, Any]) -> Candidate:
+    """An approved conversation that the audit log no longer holds."""
+
+    started = datetime.fromisoformat(approval.get("started") or approval["approved_at"])
+    turns = [Turn(question=t["question"], answer=t["answer"], steps=[Step(**s) for s in t["steps"]])
+             for t in copy["turns"]]  # fmt: skip
+    return Candidate(session_id, copy["surface"], started, None, turns)
+
+
 def listings(cur: Curation, *, since: timedelta = timedelta(days=90)) -> list[Listing]:
+    """Conversations in the window, plus every approved one that has a saved copy."""
+
     approvals = load_approvals()
+    saved = {s: copy for s, a in approvals.items() if (copy := saved_copy(a)) is not None}
+    found = candidates(cur.state_dir, cur.raw_config, since=since)
+    gone = saved.keys() - {c.session_id for c in found}
+    found += [_from_copy(s, approvals[s], saved[s]) for s in gone]
     out = []
-    for cand in candidates(cur.state_dir, cur.raw_config, since=since):
-        recording = cur.recording(cand)
+    for cand in sorted(found, key=lambda c: c.started):
+        recording = saved.get(cand.session_id) or cur.recording(cand)
         verdict = check(recording, cur.gate, cur.known)
         approved = approvals.get(cand.session_id)
         reviewed = verdict.status == "needs_review" and bool(
@@ -469,6 +494,8 @@ def approve(listing: Listing, *, accept_review: bool = False) -> None:
     approvals[listing.candidate.session_id] = {
         "rec_id": listing.rec_id,
         "sha256": recording_hash(listing.recording),
+        "recording": listing.recording,
+        "started": listing.candidate.started.isoformat(),
         "accepted_review": listing.check.status == "needs_review",
         "approved_at": datetime.now(UTC).isoformat(),
     }
@@ -486,7 +513,7 @@ def revoke(listing: Listing) -> bool:
 def bundle_recordings(
     raw_config: dict[str, Any], config_path: Path, view: Any, staging: Path
 ) -> tuple[int, list[str]]:
-    """Write every APPROVED, hash-matching, clean recording into the bundle; report the rest."""
+    """Write every APPROVED, still clean recording into the bundle; report the rest."""
 
     approvals = load_approvals()
     if not approvals:

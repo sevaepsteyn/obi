@@ -153,12 +153,13 @@ def is_cross_site(headers: Headers) -> bool:
     return urlsplit(origin).netloc.lower() != (headers.get("Host") or "").lower()
 
 
-def login_page(message: str = "") -> bytes:
-    """The sign-in page. Self-contained: no other asset is served before sign-in."""
+def login_page(message: str = "", page: str = "") -> bytes:
+    """The sign-in page, self-contained. ``page`` is the query of the page to return to."""
 
     note = f'<p role="alert">{html.escape(message)}</p>' if message else ""
     body = (
-        '<form method="post" action="/login"><label for="password">Password</label>'
+        f'<form method="post" action="/login{html.escape(page)}">'
+        '<label for="password">Password</label>'
         '<input id="password" name="password" type="password" '
         'autocomplete="current-password" autofocus required>'
         f"<button>Sign in</button>{note}</form>"

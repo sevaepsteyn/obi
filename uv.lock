@@ -1428,6 +1428,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "anthropic" },
+    { name = "cryptography" },
     { name = "httpx" },
     { name = "librouteros" },
     { name = "mcp" },
@@ -1472,6 +1473,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "anthropic", specifier = ">=0.105.2" },
+    { name = "cryptography", specifier = ">=42" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "huggingface-hub", marker = "extra == 'radio'", specifier = ">=0.20" },
     { name = "huggingface-hub", marker = "extra == 'voice'", specifier = ">=0.20" },

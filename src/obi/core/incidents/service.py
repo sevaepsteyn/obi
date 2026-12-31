@@ -28,6 +28,7 @@ from obi.core.incidents.events import CAUSE, UP, Event, classify
 from obi.core.incidents.feed import LiveTail, Row, board_events, parse_live
 from obi.core.incidents.history import allowed_by, describe_origin
 from obi.core.incidents.map import SiteMap
+from obi.core.incidents.push import PushWorker
 from obi.core.incidents.replay import REPLAY_LOG_ONLY_US
 from obi.core.incidents.sender import Messenger, Sender
 from obi.core.incidents.store import IncidentStore, StoreError
@@ -105,12 +106,14 @@ class IncidentService:
         tails: list[LiveTail] | None = None,
         audit: Callable[[AuditRecord], None] | None = None,
         messenger: Messenger | None = None,
+        push: PushWorker | None = None,
     ) -> None:
         self.settings, self.store = settings, store
         self.home, self.tz, self.logs = home, tz, logs
         self._board, self._lines, self._maintenance = board, lines, maintenance
         self._ignore, self._extra = ignore_names, extra_sites
         self._explain, self.tails, self._audit = explain, tails or [], audit
+        self.push = push
         self.sender = (
             Sender(store, messenger, tz=tz, audit=self._sent) if messenger is not None else None
         )
@@ -166,6 +169,7 @@ class IncidentService:
             home=self.home,
             extra_sites=self._extra,
             extra_links=self.settings.extra_links,
+            homes=self.settings.homes,
             excluded=lambda name: active.link(name) is not None,
         )
         self._allowed = allowed_by(active, self._ignore)
@@ -404,6 +408,7 @@ class IncidentService:
     def snapshot(self) -> dict[str, Any]:
         states = [i.state for i in self.engine.incidents if i.announced_us is not None]
         return {
+            "at_us": int(time.time() * 1e6),
             "mode": self.status.mode,
             "stage": self.settings.stage,
             "paused": self.store.paused,
@@ -471,6 +476,10 @@ def incidents_db(config: Config) -> Path:
     return (settings.db_path if settings else default_incidents_db_path()).expanduser()
 
 
+def push_key(config: Config) -> Path:
+    return incidents_db(config).with_name("push-key.pem")
+
+
 def read_status(config: Config) -> dict[str, Any] | None:
     """What the running service last said of itself; ``None`` when there is nothing to read."""
 
@@ -530,7 +539,12 @@ def build(config: Config, config_path: Path) -> IncidentService:
         tails=tails,
         audit=trail.record,
         messenger=messenger,
-    )
+        push=(
+            PushWorker(incidents_db(config), push_key(config), settings.push_contact,
+                       config.logs.tzinfo())
+            if settings.push_contact else None
+        ),
+    )  # fmt: skip
 
 
 def run(
@@ -547,6 +561,8 @@ def run(
     service.start(int(clock() * 1e6))
     for tail in service.tails:
         tail.start()
+    if service.push is not None:
+        service.push.start()
     failures = 0
     reported = 0.0
     try:
@@ -569,6 +585,8 @@ def run(
     finally:
         for tail in service.tails:
             tail.stop()
+        if service.push is not None:
+            service.push.stop()
     return 0
 
 

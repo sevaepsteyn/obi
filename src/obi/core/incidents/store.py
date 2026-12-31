@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -87,6 +87,25 @@ _MIGRATIONS = (
     );
     CREATE INDEX idx_withheld_incident ON withheld (incident, at_us);
     """,
+    # v4 (feature 164): how far each reader of the inbox has read. What is over by now counts as
+    # read. The service and the web server may both get here first, so it can run twice.
+    """
+    CREATE TABLE IF NOT EXISTS read_marks (
+        reader TEXT NOT NULL, incident TEXT NOT NULL, effect INTEGER NOT NULL,
+        at_us INTEGER NOT NULL, PRIMARY KEY (reader, incident)
+    ) WITHOUT ROWID;
+    INSERT OR IGNORE INTO read_marks
+        SELECT 'shared', e.incident, MAX(e.id), MAX(e.at_us) FROM effects e
+        JOIN incidents i ON i.id = e.incident WHERE i.state = 'closed' GROUP BY e.incident;
+    """,
+    # v5 (feature 166): devices that asked for push notifications, and how far each was told.
+    """
+    CREATE TABLE IF NOT EXISTS push_devices (
+        id TEXT PRIMARY KEY, reader TEXT NOT NULL, label TEXT NOT NULL, endpoint TEXT NOT NULL,
+        p256dh TEXT NOT NULL, auth TEXT NOT NULL, added_us INTEGER NOT NULL,
+        cursor INTEGER NOT NULL, hello INTEGER NOT NULL, told_us INTEGER, error TEXT
+    ) WITHOUT ROWID;
+    """,
 )
 
 
@@ -106,6 +125,23 @@ class Thread:
     ts: str
     text: str
     own: bool
+
+
+@dataclass(frozen=True)
+class Device:
+    """A browser that asked for push notifications. ``hello``: a greeting is due."""
+
+    id: str
+    reader: str
+    label: str
+    endpoint: str
+    p256dh: str
+    auth: str
+    added_us: int
+    cursor: int
+    hello: bool
+    told_us: int | None
+    error: str | None
 
 
 def _dump(incident: Incident) -> str:
@@ -419,6 +455,103 @@ class IncidentStore:
                 "SELECT at_us, source, text FROM withheld WHERE incident = ? ORDER BY id", (name,)
             )
         ]
+
+    # --- the inbox (feature 164) -----------------------------------------------------------
+
+    def news(self, name: str, kinds: tuple[str, ...]) -> list[tuple[int, int, str, str]]:
+        """Everything worth telling about an incident, sent or not: id, time, kind, reason."""
+
+        marks = ", ".join("?" * len(kinds))
+        return [
+            (int(number), int(at), str(kind), str(reason))
+            for number, at, kind, reason in self.conn.execute(
+                "SELECT id, at_us, kind, reason FROM effects WHERE incident = ?"
+                f" AND kind IN ({marks}) ORDER BY id",
+                (name, *kinds),
+            )
+        ]
+
+    def marks(self, reader: str) -> dict[str, int]:
+        return {
+            str(name): int(effect)
+            for name, effect in self.conn.execute(
+                "SELECT incident, effect FROM read_marks WHERE reader = ?", (reader,)
+            )
+        }
+
+    def mark_read(
+        self, reader: str, upto: Mapping[str, int], now_us: int, *, seen: bool = True
+    ) -> None:
+        """A mark only moves forward, and never past news that exists."""
+
+        with self.transaction():
+            if not seen:
+                self.conn.executemany(
+                    "DELETE FROM read_marks WHERE reader = ? AND incident = ?",
+                    [(reader, name) for name in upto],
+                )
+                return
+            self.conn.executemany(
+                "INSERT INTO read_marks SELECT ?, incident, MAX(id), ? FROM effects"
+                " WHERE incident = ? AND id <= ? GROUP BY incident"
+                " ON CONFLICT (reader, incident) DO UPDATE SET"
+                " effect = MAX(effect, excluded.effect), at_us = excluded.at_us",
+                [(reader, now_us, name, number) for name, number in upto.items()],
+            )
+
+    # --- push notifications (feature 166) --------------------------------------------------
+
+    def newest_effect(self) -> int:
+        return int(self.conn.execute("SELECT COALESCE(MAX(id), 0) FROM effects").fetchone()[0])
+
+    def news_after(self, cursor: int, kinds: tuple[str, ...]) -> list[tuple[str, int, str, str]]:
+        """Incident, time, kind and reason of everything worth telling since ``cursor``."""
+
+        marks = ", ".join("?" * len(kinds))
+        return [
+            (str(name), int(at), str(kind), str(reason))
+            for name, at, kind, reason in self.conn.execute(
+                "SELECT incident, at_us, kind, reason FROM effects WHERE id > ?"
+                f" AND kind IN ({marks}) ORDER BY id",
+                (cursor, *kinds),
+            )
+        ]
+
+    def devices(self) -> list[Device]:
+        rows = self.conn.execute(
+            "SELECT id, reader, label, endpoint, p256dh, auth, added_us, cursor, hello, told_us,"
+            " error FROM push_devices ORDER BY added_us, id"
+        ).fetchall()
+        return [Device(*row) for row in rows]
+
+    def add_device(
+        self, name: str, reader: str, label: str, keys: tuple[str, str, str], now_us: int
+    ) -> None:
+        """Told from now on. Signing up again renews the keys and greets again."""
+
+        self.conn.execute(
+            "INSERT OR REPLACE INTO push_devices VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, NULL)",
+            (name, reader, label, *keys, now_us, self.newest_effect()),
+        )
+
+    def remove_device(self, name: str) -> bool:
+        gone = self.conn.execute("DELETE FROM push_devices WHERE id = ?", (name,))
+        return gone.rowcount > 0
+
+    def greet_devices(self) -> None:
+        self.conn.execute("UPDATE push_devices SET hello = 1")
+
+    def device_told(self, name: str, cursor: int, now_us: int | None) -> None:
+        """``now_us`` is ``None`` when there was nothing to say to it."""
+
+        self.conn.execute(
+            "UPDATE push_devices SET cursor = ?, hello = 0, error = NULL,"
+            " told_us = COALESCE(?, told_us) WHERE id = ?",
+            (cursor, now_us, name),
+        )
+
+    def device_failed(self, name: str, error: str) -> None:
+        self.conn.execute("UPDATE push_devices SET error = ? WHERE id = ?", (error, name))
 
     # --- periods without sight -------------------------------------------------------------
 

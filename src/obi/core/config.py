@@ -8,10 +8,12 @@ read-only RouterOS user. Credentials are wrapped in :class:`Secret` so they neve
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import stat
 import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, tzinfo
 from pathlib import Path
@@ -57,6 +59,49 @@ class Secret:
         return hash(self._value)
 
 
+IpNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+@dataclass(frozen=True)
+class RouterosCredential:
+    """One ``[[routeros.credentials]]`` entry (feature 160): the login for some address ranges.
+
+    ``None`` means "same as ``[routeros]``", so an entry may change only the password, only the
+    transport, or nothing at all (which carves an exception out of a wider range).
+    """
+
+    ranges: tuple[IpNetwork, ...]
+    username: str | None = None
+    password: Secret | None = None
+    use_tls: bool | None = None
+    api_port: int | None = None
+
+
+def credential_for(
+    credentials: Sequence[RouterosCredential], address: str
+) -> RouterosCredential | None:
+    """The entry whose most specific range contains ``address``; ``None`` ⇒ the default login.
+
+    A hostname matches no range, so it always gets the default login.
+    """
+
+    try:
+        addr = ipaddress.ip_address(address)
+    except ValueError:
+        return None
+    best: RouterosCredential | None = None
+    best_prefix = -1
+    for credential in credentials:
+        for network in credential.ranges:
+            if (
+                network.version == addr.version
+                and network.prefixlen > best_prefix
+                and addr in network
+            ):
+                best, best_prefix = credential, network.prefixlen
+    return best
+
+
 @dataclass
 class RouterosSettings:
     """Connection settings for the Mikrotik RouterOS API."""
@@ -65,6 +110,38 @@ class RouterosSettings:
     password: Secret
     use_tls: bool = True
     api_port: int | None = None  # defaults to 8729 (TLS) / 8728 (plain) when unset
+    credentials: list[RouterosCredential] = field(default_factory=list)  # 160: per-range logins
+
+    def for_address(self, address: str) -> RouterosSettings:
+        """The settings to connect to ``address`` with (feature 160)."""
+
+        entry = credential_for(self.credentials, address)
+        if entry is None:
+            return self
+        api_port = entry.api_port
+        # An entry that picks its own transport gets that transport's standard port, not a custom
+        # port that [routeros] declared for the other one.
+        if api_port is None and entry.use_tls in (None, self.use_tls):
+            api_port = self.api_port
+        return RouterosSettings(
+            username=self.username if entry.username is None else entry.username,
+            password=self.password if entry.password is None else entry.password,
+            use_tls=self.use_tls if entry.use_tls is None else entry.use_tls,
+            api_port=api_port,
+        )
+
+    @property
+    def usernames(self) -> list[str]:
+        """Every account obi logs in as, the default first, without repeats."""
+
+        names = [self.username, *(c.username for c in self.credentials if c.username is not None)]
+        return list(dict.fromkeys(names))
+
+    @property
+    def passwords(self) -> list[Secret]:
+        """Every configured password, for the redaction lists."""
+
+        return [self.password, *(c.password for c in self.credentials if c.password is not None)]
 
     @property
     def port(self) -> int:
@@ -479,8 +556,13 @@ class IncidentsSettings:
     ssh_user: str = ""
     db_path: Path = field(default_factory=default_incidents_db_path)
     extra_links: tuple[tuple[str, str], ...] = ()
+    #: Home routers: a name pattern and the site they hang off (feature 165).
+    homes: tuple[tuple[str, str], ...] = ()
     #: Who gets the messages (from stage "alongside" on). Empty: the watcher's recipient.
     slack_user: str = ""
+    #: Push notifications (feature 166): whom a push service may contact, a https or mailto
+    #: address it requires. Empty: off.
+    push_contact: str = ""
 
 
 @dataclass
@@ -730,7 +812,8 @@ class UnifiNetworkSettings:
     (an empty list, the default); entries match a site's name / internalReference / id.
     ``verify_tls`` defaults on (cloud certs are valid; false for a self-signed local console). The
     ``name_filter``
-    is an optional default device-name substring filter (FR-011).
+    is an optional default device-name substring filter (FR-011). ``questions`` (163) offers the
+    live read to chat and MCP; it is off unless asked for, because the wifi may be another team's.
     """
 
     base_url: str
@@ -740,6 +823,7 @@ class UnifiNetworkSettings:
     verify_tls: bool = True
     timeout: float = 15.0
     name_filter: str | None = None
+    questions: bool = False
 
 
 @dataclass
@@ -788,11 +872,15 @@ class UnifiInternalSettings:
     defaults to :data:`DEFAULT_UNIFI_EVENT_CATEGORIES` (all but ``CLIENT_DEVICES``).
     ``retention_window`` is the first-run backfill lookback (FR-017). obi uses the credential
     strictly read-only (FR-010).
+
+    Without a username the reader uses ``api_key``, the ``[unifi-network]`` key (168): newer
+    controllers accept it here too.
     """
 
     base_url: str
-    username: Secret
-    password: Secret
+    username: Secret | None = None
+    password: Secret | None = None
+    api_key: Secret | None = None
     sites: list[str] = field(default_factory=list)  # empty = all sites
     verify_tls: bool = True
     timeout: float = 15.0
@@ -879,6 +967,8 @@ class WebSettings:
     bind: str = "0.0.0.0"
     # 142: the shared sign-in password. None ⇒ no sign-in (web/auth.py).
     password: Secret | None = None
+    # 162: the bearer token for MCP over HTTP at /mcp. None ⇒ the route does not exist.
+    mcp_token: Secret | None = None
     # 031: states whose GNIS gazetteer names the peak labels; empty = peaks omitted
     # (named in the export summary), never an error. Live network: ["NV"].
     gnis_states: list[str] = field(default_factory=list)
@@ -1238,6 +1328,19 @@ class ConfigBackupSettings:
     # fixed ``/export [verbose] [terse]`` (no operator-supplied command text; Principle I).
     terse: bool = True
     verbose: bool = False
+    # 160: inherited with the [routeros] login; empty when [configs] names its own account.
+    credentials: list[RouterosCredential] = field(default_factory=list)
+
+    def login_for(self, address: str) -> tuple[str, Secret]:
+        """The SSH username and password for ``address``."""
+
+        entry = credential_for(self.credentials, address)
+        if entry is None:
+            return self.username, self.password
+        return (
+            self.username if entry.username is None else entry.username,
+            self.password if entry.password is None else entry.password,
+        )
 
 
 def default_audit_db_path() -> Path:
@@ -1280,10 +1383,28 @@ class ServiceSettings:
     plist — needed only for a host whose secrets live in the environment rather than the config
     file. The plist itself never carries a token; supervised daemons read the config at runtime
     exactly as the foreground process does.
+
+    Feature 159: ``headless`` supervises the services as system launchd jobs that run as this
+    account from boot, with nobody logged in. ``instance`` goes into every launchd label
+    (``com.obi.<instance>.web``) so two instances on one Mac never share one; headless defaults it
+    to the account name. ``collectors`` names the cron collectors this instance runs (``None``:
+    all of them), so status and the dashboard do not call the others stale.
     """
 
     run_at_login: bool = True
     environment: dict[str, str] = field(default_factory=dict)
+    headless: bool = False
+    instance: str | None = None
+    collectors: tuple[str, ...] | None = None
+
+
+_INSTANCE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}")
+
+
+def valid_instance_name(name: str) -> bool:
+    """Whether ``name`` can be one component of a launchd label and a file name."""
+
+    return _INSTANCE_NAME.fullmatch(name) is not None
 
 
 def default_dash_state_dir() -> Path:
@@ -1920,6 +2041,7 @@ def load_config(path: Path) -> Config:
             password=Secret(str(routeros_data["password"])),
             use_tls=bool(routeros_data.get("use_tls", True)),
             api_port=int(api_port_raw) if api_port_raw is not None else None,
+            credentials=_parse_routeros_credentials(routeros_data.get("credentials")),
         )
     # feature 028: [routeros.live] tunes the live-tool caps (safe defaults when absent).
     routeros_live = _parse_routeros_live(
@@ -2017,7 +2139,11 @@ def load_config(path: Path) -> Config:
             )
         un_timeout = _unifi_common("timeout")
         un_filter = _unifi_common("name_filter")
+        questions = unifi_network_data.get("questions", False)
+        if not isinstance(questions, bool):
+            raise ConfigError("[unifi-network] questions must be true or false")
         unifi_network = UnifiNetworkSettings(
+            questions=questions,
             base_url=str(net_base_url).rstrip("/"),
             api_key=(
                 Secret(str(unifi_network_data["api_key"]))
@@ -2039,16 +2165,21 @@ def load_config(path: Path) -> Config:
     # requires base_url (from [unifi]/[unifi-network]) + username+password; inherits the common
     # coordinates so one console is configured once. obi uses the credential strictly read-only.
     unifi_internal: UnifiInternalSettings | None = None
-    if unifi_internal_data:
+    if unifi_internal_data is not None:
+        if not isinstance(unifi_internal_data, dict):
+            raise ConfigError("[unifi-internal] must be a table")
         int_base_url = _unifi_common("base_url")
         if not int_base_url:
             raise ConfigError(
                 "[unifi-internal] requires 'base_url' (set it in [unifi] or [unifi-network])"
             )
-        if not unifi_internal_data.get("username") or not unifi_internal_data.get("password"):
+        int_user = unifi_internal_data.get("username")
+        int_password = unifi_internal_data.get("password")
+        int_key = unifi_network.api_key if unifi_network is not None else None
+        if bool(int_user) != bool(int_password) or not (int_user or int_key):
             raise ConfigError(
                 "[unifi-internal] section requires both 'username' and 'password' "
-                "(a console-local admin account)"
+                "(a console-local admin account), or neither when [unifi-network] has an api_key"
             )
         ui_timeout = _unifi_common("timeout")
         cats_raw = unifi_internal_data.get("categories")
@@ -2059,8 +2190,9 @@ def load_config(path: Path) -> Config:
         )
         unifi_internal = UnifiInternalSettings(
             base_url=str(int_base_url).rstrip("/"),
-            username=Secret(str(unifi_internal_data["username"])),
-            password=Secret(str(unifi_internal_data["password"])),
+            username=Secret(str(int_user)) if int_user else None,
+            password=Secret(str(int_password)) if int_password else None,
+            api_key=None if int_user else int_key,
             sites=_unifi_sites(_unifi_common("sites", [])),
             verify_tls=bool(_unifi_common("verify_tls", True)),
             timeout=float(ui_timeout) if ui_timeout is not None else 15.0,
@@ -2329,10 +2461,32 @@ def _parse_service(service_data: object) -> ServiceSettings:
         return ServiceSettings()
     env_raw = service_data.get("environment", {})
     environment = {str(k): str(v) for k, v in env_raw.items()} if isinstance(env_raw, dict) else {}
+    headless = service_data.get("headless", False)
+    if not isinstance(headless, bool):
+        raise ConfigError("[service] headless must be true or false")
+    instance = service_data.get("instance")
+    if instance is not None and not (isinstance(instance, str) and valid_instance_name(instance)):
+        raise ConfigError(
+            f"[service] instance must be letters, digits, '-' or '_' (got {instance!r})"
+        )
     return ServiceSettings(
         run_at_login=bool(service_data.get("run_at_login", True)),
         environment=environment,
+        headless=headless,
+        instance=instance,
+        collectors=_parse_collectors(service_data.get("collectors")),
     )
+
+
+def _parse_collectors(raw: object) -> tuple[str, ...] | None:
+    if raw is None:
+        return None
+    from obi.core.service import COLLECTORS  # it imports this module
+
+    known = [c.name for c in COLLECTORS]
+    if not isinstance(raw, list) or any(name not in known for name in raw):
+        raise ConfigError(f"[service] collectors must be a list drawn from: {', '.join(known)}")
+    return tuple(raw)
 
 
 def _parse_audit(audit_data: object) -> AuditSettings:
@@ -2374,12 +2528,14 @@ def _parse_config_backup(
 
     username_raw = configs_data.get("username")
     password_raw = configs_data.get("password")
+    credentials: list[RouterosCredential] = []
     if username_raw and password_raw is not None:
         username = str(username_raw)
         password = Secret(str(password_raw))
     elif routeros is not None:
         username = routeros.username
         password = routeros.password
+        credentials = routeros.credentials
     else:
         raise ConfigError(
             "[configs] needs SSH credentials: add 'username' and 'password', or a [routeros] "
@@ -2403,6 +2559,7 @@ def _parse_config_backup(
         targets=str(configs_data.get("targets", "")),
         terse=bool(configs_data.get("terse", True)),
         verbose=bool(configs_data.get("verbose", False)),
+        credentials=credentials,
     )
 
 
@@ -2497,7 +2654,18 @@ def _parse_web(web_data: object) -> WebSettings:
     ):
         # Never echo the value: this message reaches logs.
         raise ConfigError("[web] password must be a string of at least 8 characters")
+    token_raw = web_data.get("mcp_token")
+    if token_raw is not None and (
+        not isinstance(token_raw, str)
+        or len(token_raw) < 8
+        or not token_raw.isascii()
+        or any(not c.isprintable() or c.isspace() for c in token_raw)
+    ):
+        raise ConfigError(
+            "[web] mcp_token must be at least 8 characters, plain ASCII, without spaces"
+        )
     return WebSettings(
+        mcp_token=Secret(token_raw) if token_raw is not None else None,
         password=Secret(password_raw) if password_raw is not None else None,
         export_path=(
             Path(str(export_raw)).expanduser() if export_raw else default_web_dir() / "links.json"
@@ -2570,6 +2738,60 @@ def _parse_voice(voice_data: object) -> VoiceSettings:
         web_idle_minutes=web_idle_minutes,
         web_max_seconds=web_max_seconds,
     )
+
+
+_ROUTEROS_CREDENTIAL_KEYS = frozenset({"ranges", "username", "password", "use_tls", "api_port"})
+
+
+def _parse_routeros_credentials(raw: object) -> list[RouterosCredential]:
+    """Parse ``[[routeros.credentials]]`` (feature 160). Strict, because a typo here would quietly
+    offer the wrong login to a device; messages name the entry and never quote a password."""
+
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(entry, dict) for entry in raw):
+        raise ConfigError("[[routeros.credentials]] must be a list of tables (double brackets)")
+    out: list[RouterosCredential] = []
+    owner: dict[IpNetwork, int] = {}
+    for number, entry in enumerate(raw, start=1):
+        where = f"[[routeros.credentials]] entry {number}"
+        unknown = sorted(set(entry) - _ROUTEROS_CREDENTIAL_KEYS)
+        if unknown:
+            raise ConfigError(f"{where}: unknown key(s) {', '.join(unknown)}")
+        ranges_raw = entry.get("ranges")
+        if not isinstance(ranges_raw, list) or not ranges_raw:
+            raise ConfigError(f"{where} needs 'ranges', a non-empty list of addresses or CIDRs")
+        networks: list[IpNetwork] = []
+        for value in ranges_raw:
+            try:
+                network = ipaddress.ip_network(str(value), strict=False)
+            except ValueError as exc:
+                raise ConfigError(f"{where}: {value!r} is not an address or CIDR range") from exc
+            if network in owner and owner[network] != number:
+                raise ConfigError(f"{where}: {network} is already in entry {owner[network]}")
+            owner[network] = number
+            networks.append(network)
+        for key in ("username", "password"):
+            if key in entry and (not isinstance(entry[key], str) or not entry[key]):
+                raise ConfigError(f"{where}: '{key}' must be a non-empty string")
+        use_tls = entry.get("use_tls")
+        if use_tls is not None and not isinstance(use_tls, bool):
+            raise ConfigError(f"{where}: 'use_tls' must be true or false")
+        api_port = entry.get("api_port")
+        if api_port is not None and (
+            isinstance(api_port, bool) or not isinstance(api_port, int) or not 0 < api_port < 65536
+        ):
+            raise ConfigError(f"{where}: 'api_port' must be a port number (1-65535)")
+        out.append(
+            RouterosCredential(
+                ranges=tuple(networks),
+                username=entry.get("username"),
+                password=Secret(entry["password"]) if "password" in entry else None,
+                use_tls=use_tls,
+                api_port=api_port,
+            )
+        )
+    return out
 
 
 def _parse_routeros_live(live_data: object) -> RouterosLiveSettings:
@@ -3363,6 +3585,19 @@ def _parse_incidents(raw: object) -> IncidentsSettings | None:
         if not (isinstance(pair, list) and len(pair) == 2):
             raise ConfigError('[incidents] extra_links entries are pairs, like ["hub", "office"]')
         links.append((str(pair[0]).lower(), str(pair[1]).lower()))
+    push = raw.get("push")
+    contact = push.get("contact") if isinstance(push, dict) else None
+    if push is not None and not re.fullmatch(r"(https://|mailto:)[^\s<>\"]+", str(contact)):
+        raise ConfigError('[incidents.push] needs contact, a "https://…" or "mailto:…" address')
+    homes = []
+    entries = raw.get("homes", [])
+    for entry in entries if isinstance(entries, list) else [None]:
+        pair = (entry.get("match"), entry.get("behind")) if isinstance(entry, dict) else ()
+        if not pair or not all(isinstance(text, str) and text.strip() for text in pair):
+            raise ConfigError(
+                '[[incidents.homes]] needs match (such as "home-gw-*") and behind (their site)'
+            )
+        homes.append((str(pair[0]).strip().lower(), str(pair[1]).strip().lower()))
     db_raw = raw.get("db_path")
     return IncidentsSettings(
         stage=stage,
@@ -3372,7 +3607,9 @@ def _parse_incidents(raw: object) -> IncidentsSettings | None:
         ssh_user=user,
         db_path=Path(str(db_raw)).expanduser() if db_raw else default_incidents_db_path(),
         extra_links=tuple(links),
+        homes=tuple(homes),
         slack_user=str(raw.get("slack_user", "")).strip(),
+        push_contact=str(contact or ""),
     )
 
 

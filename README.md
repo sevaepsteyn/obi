@@ -88,7 +88,7 @@ network, with recorded chats replayed. It runs entirely in your browser.
 <td colspan="2" valign="top"><b>Watcher</b><br>Hourly LLM review of logs and metrics, findings to Slack<br><sub>Guide: <a href="docs/guide/watcher.md">watcher</a></sub></td>
 </tr>
 <tr>
-<td colspan="2" valign="top"><b>Incidents</b><br>One dead relay is one incident, with where it started and what it cut off; optionally one Slack thread each<br><sub>Guide: <a href="docs/guide/incidents.md">incidents</a></sub></td>
+<td colspan="2" valign="top"><b>Incidents</b><br>One dead relay is one incident, with where it started and what it cut off; an inbox in the browser and the terminal, and optionally one Slack thread each<br><sub>Guide: <a href="docs/guide/incidents.md">incidents</a></sub></td>
 </tr>
 <tr>
 <td width="50%" valign="top"><b>Dashboard and paging</b><br>One status board, in the browser or full-screen in the terminal; maintenance mode, pager alerts<br><sub>Guide: <a href="docs/guide/dashboard.md">dashboard</a>, <a href="docs/setup/paging.md">paging</a></sub></td>
@@ -105,7 +105,7 @@ network, with recorded chats replayed. It runs entirely in your browser.
 <td colspan="2" valign="top"><b>Local stores</b><br>Verified archives, hourly metric rollups and log rotation<br><sub>Guide: <a href="docs/guide/stores.md">stores</a></sub></td>
 </tr>
 <tr>
-<td colspan="2" valign="top"><b>Services</b><br>Run the web, Slack, radio and mesh daemons under launchd<br><sub>Guide: <a href="docs/guide/services.md">services</a></sub></td>
+<td colspan="2" valign="top"><b>Services</b><br>Run the web, Slack, radio and mesh daemons under launchd; a second instance on the same Mac<br><sub>Guide: <a href="docs/guide/services.md">services</a>, <a href="docs/setup/second-instance.md">second instance</a></sub></td>
 </tr>
 <tr>
 <td colspan="2" valign="top"><b>Event extras</b><br>Weather, gate traffic, status lighting, Meshtastic location, city grid<br><sub>Guide: <a href="docs/guide/weather-traffic.md">weather-traffic</a>, <a href="docs/guide/lighting.md">lighting</a>, <a href="docs/guide/mesh.md">mesh</a></sub></td>

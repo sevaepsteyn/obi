@@ -39,9 +39,9 @@ from mcp.types import (
     Tool,
 )
 
-from obi.core.audit import audit_scope, recorder_from_config
+from obi.core.audit import AuditRecorder, audit_scope, recorder_from_config
 from obi.core.config import Config
-from obi.core.toolset import build_dispatch, build_operator_tools
+from obi.core.toolset import ToolDefinition, build_dispatch, build_operator_tools
 
 SERVER_NAME = "obi"
 
@@ -87,9 +87,12 @@ def served_tools(config: Config | None = None) -> list[Tool]:
     — it only ever narrows, exactly as every other surface does.
     """
 
+    return _as_mcp(build_operator_tools(config))
+
+
+def _as_mcp(tools: list[ToolDefinition]) -> list[Tool]:
     return [
-        Tool(name=t.name, description=t.description, input_schema=t.input_schema)
-        for t in build_operator_tools(config)
+        Tool(name=t.name, description=t.description, input_schema=t.input_schema) for t in tools
     ]
 
 
@@ -100,27 +103,45 @@ def _version() -> str:
         return ""
 
 
-def create_server(config: Config) -> Server[Any]:
-    """Wire the low-level MCP server over chat's exact tool context and dispatch."""
+def create_server(
+    config: Config,
+    *,
+    tools: list[ToolDefinition] | None = None,
+    recorder: AuditRecorder | None = None,
+    session_id: str | None = None,
+) -> Server[Any]:
+    """Wire the low-level MCP server over chat's exact tool context and dispatch.
+
+    The defaults are the stdio server: the operator toolset and an audit session of its own.
+    Network MCP (162, ``web/mcp_api.py``) builds one server per request, so it passes its narrower
+    toolset, the web server's long-lived recorder and a fixed session id.
+    """
 
     # Local import: pulls the chat session module (rich, LLM client types) only when a server
     # is actually built, keeping `import obi.mcp.server` light for the parity test.
     from obi.chat.session import build_tool_context
 
     ctx = build_tool_context(config)
-    dispatch = build_dispatch(ctx, build_operator_tools(config))
+    served = build_operator_tools(config) if tools is None else tools
+    dispatch = build_dispatch(ctx, served)
     # One recorder + session id per server process = one audited session per client
     # connection. The scope is entered around EACH dispatched call (in its worker thread)
     # rather than around server.run: the SDK's context streams run request handlers in the
     # context captured at the transport, so a scope opened around the serve loop would be
     # invisible to them.
-    recorder = recorder_from_config(config)
-    session_id = f"mcp-{uuid.uuid4().hex[:12]}"
+    if session_id is None:
+        recorder = recorder_from_config(config)
+        session_id = f"mcp-{uuid.uuid4().hex[:12]}"
+    instructions = (
+        build_instructions(config)
+        if any(tool.name == "wled_set" for tool in served)
+        else _INSTRUCTIONS_BASE
+    )
 
     async def on_list_tools(
         _ctx: ServerRequestContext[Any], _params: PaginatedRequestParams | None
     ) -> ListToolsResult:
-        return ListToolsResult(tools=served_tools(config))
+        return ListToolsResult(tools=_as_mcp(served))
 
     async def on_call_tool(
         _ctx: ServerRequestContext[Any], params: CallToolRequestParams
@@ -146,7 +167,7 @@ def create_server(config: Config) -> Server[Any]:
     return Server(
         name=SERVER_NAME,
         version=_version(),
-        instructions=_READ_ME_FIRST + build_instructions(config),
+        instructions=_READ_ME_FIRST + instructions,
         on_list_tools=on_list_tools,
         on_call_tool=on_call_tool,
     )

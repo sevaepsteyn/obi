@@ -22,7 +22,7 @@ RouterOS only; targets come from the `[routeros]` roster ([routeros.md](./router
 
 ```toml
 [configs]                 # presence enables `obi configs ingest`
-# username / password     # optional — omit to reuse the [routeros] account
+# username / password     # optional — omit to reuse the [routeros] logins, per-range ones included
 # ssh_port    = 22
 # timeout     = 10.0      # seconds per device (/export is slower than a status read)
 # concurrency = 8

@@ -97,6 +97,41 @@ def test_list_show_approve_revoke(env: Env) -> None:
     assert "chat-0" not in text and "slack-C0" not in text  # never the real session id
 
 
+def test_an_approved_chat_outlives_prices_and_the_audit_log(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clean = next(r for r in _rows(env) if r["status"] == "new")
+    approved = json.loads(env.cli("show", clean["id"]).stdout)
+    assert env.cli("approve", clean["id"]).exit_code == 0
+    monkeypatch.setattr("obi.core.pricing.estimate_cost", lambda *a, **k: 123.0)
+    with sqlite3.connect(env.audit) as db:
+        db.execute("DELETE FROM events")
+
+    (row,) = _rows(env)  # the others are gone with the log
+    assert (row["id"], row["status"], row["date"]) == (clean["id"], "approved", clean["date"])
+    bundle = tmp_path / "bundle"
+    result = run_cli("demo", "export", "--config", str(env.config), "--dataset", str(env.dataset),
+                     "--out", str(bundle), "--json")  # fmt: skip
+    assert result.exit_code == 0, result.output
+    assert json.loads((bundle / "data/chat" / f"{clean['id']}.json").read_text()) == approved
+    assert env.cli("revoke", clean["id"]).exit_code == 0
+    assert _rows(env) == []
+
+
+def test_a_saved_copy_is_checked_again(env: Env) -> None:
+    clean = next(r for r in _rows(env) if r["status"] == "new")
+    assert env.cli("approve", clean["id"]).exit_code == 0
+    ((session, approval),) = chats_mod.load_approvals().items()
+    approval["recording"]["turns"][0]["answer"] += " via 10.99.0.1"
+    # Edited, but not re-pinned: the copy is ignored and the fresh rewrite is used.
+    chats_mod.save_approvals({session: approval})
+    assert "10.99.0.1" not in env.cli("show", clean["id"]).stdout
+    # Pinned text that the gate refuses today never ships.
+    approval["sha256"] = chats_mod.recording_hash(approval["recording"])
+    chats_mod.save_approvals({session: approval})
+    assert next(r for r in _rows(env) if r["id"] == clean["id"])["status"] == "refused"
+
+
 def test_bad_since_and_table(env: Env) -> None:
     assert env.cli("list", "--since", "soon").exit_code == 2
     table = env.cli("list", "--since", "36500d", "--surface", "slack")
@@ -143,9 +178,13 @@ def test_two_approved_recordings_ship_and_autoplay(env: Env, tmp_path: Path) -> 
                      "--out", str(bundle), "--json")  # fmt: skip
     assert result.exit_code == 0, result.output
     index = json.loads((bundle / "data" / "chat" / "index.json").read_text())
-    assert sorted(r["id"] for r in index["recordings"]) == sorted(r["id"] for r in clean)
+    # the operator's own first, then the invented wifi examples (169)
+    invented = ["rec-wifi-1", "rec-wifi-2"]
+    listed = [r["id"] for r in index["recordings"]]
+    assert sorted(listed[:2]) == sorted(r["id"] for r in clean)
+    assert listed[2:] == invented
     assert sorted(p.stem for p in (bundle / "data" / "chat").glob("rec-*.json")) == sorted(
-        r["id"] for r in clean
+        [r["id"] for r in clean] + invented
     )
     if not Path(CHROME).exists():
         pytest.skip("Chrome not installed")
@@ -159,6 +198,6 @@ def test_two_approved_recordings_ship_and_autoplay(env: Env, tmp_path: Path) -> 
         server.server_close()
     first = json.loads((bundle / "data" / "chat" / f"{index['recordings'][0]['id']}.json")
                        .read_text())  # fmt: skip
-    assert "recorded preview · 1 of 2" in dom
+    assert "recorded preview · 1 of 4" in dom
     assert html.escape(first["turns"][0]["question"], quote=False) in dom
     assert "talk-entry obi" in dom

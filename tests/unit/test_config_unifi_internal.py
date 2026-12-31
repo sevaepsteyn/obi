@@ -152,3 +152,23 @@ password = "pw"
 """
     cfg = load_config(_write(tmp_path, text))  # does not raise "no source configured"
     assert cfg.unifi_internal is not None
+
+
+def test_without_a_login_the_network_key_is_used(tmp_path: Path) -> None:
+    """168: an empty section is enough when [unifi-network] has a key; half a login is not."""
+
+    cfg = load_config(_write(tmp_path, _BACKCOMPAT_011 + "\n[unifi-internal]\n"))
+    ui = cfg.unifi_internal
+    assert ui is not None and ui.username is None and ui.api_key is not None
+    assert ui.api_key.reveal() == "x-api-key-value" and "x-api-key-value" not in repr(ui)
+    both = load_config(_write(tmp_path, _THREE_SECTION)).unifi_internal
+    assert both is not None and both.api_key is None  # a login wins
+    with pytest.raises(ConfigError, match="both"):
+        load_config(_write(tmp_path, _BACKCOMPAT_011 + '\n[unifi-internal]\nusername = "a"\n'))
+    with pytest.raises(ConfigError, match="neither"):
+        load_config(
+            _write(
+                tmp_path,
+                '[unifi]\nbase_url = "https://c.example"\n[unifi-internal]\ntimeout = 5\n',
+            )
+        )

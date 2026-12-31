@@ -231,6 +231,43 @@ def test_web_serve_cli_voice_prints_the_disclosure_once(
     assert serve_records and serve_records[-1]["params"]["voice"] is True
 
 
+@pytest.mark.parametrize("cause", ["disabled", "no-extra", "model-not-downloaded"])
+def test_builder_without_speech_still_returns_a_typed_chat_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cause: str
+) -> None:
+    """161: whatever keeps speech from loading, typed chat survives, and the log says why."""
+
+    import io
+
+    from rich.console import Console
+
+    from obi.cli import main as cli_main
+    from obi.voice.errors import VoiceUnavailable
+    from tests.fakes import chat_config, chat_runtime, save_inventory, text_response
+
+    config = chat_config(tmp_path)
+    save_inventory(config.inventory_path, [])
+    runtime = chat_runtime(config, responses=[text_response("up.")])
+    monkeypatch.setattr("obi.chat.session.build_runtime", lambda _config: runtime)
+
+    def ensure(*_args: object) -> bool:
+        if cause == "no-extra":
+            raise VoiceUnavailable("run: uv sync --extra voice")
+        if cause == "model-not-downloaded":
+            raise EOFError
+        raise AssertionError("speech must not be touched with voice off")
+
+    monkeypatch.setattr("obi.voice.session.ensure_model_available", ensure)
+    if cause == "disabled":
+        config.web.voice = False
+    out = io.StringIO()
+    console = Console(file=out, width=300)
+    engine = cli_main._build_voice_web_app(config, console, console, label="web voice")
+    assert engine.transcriber is None
+    assert engine.runtime.system == runtime.system  # no spoken-style prompt for typed-only chat
+    assert ("Typed chat still works" in out.getvalue()) is (cause != "disabled")
+
+
 def test_viewer_js_contains_no_geodesy(served: str) -> None:
     """Principle III tripwire: the viewer must consume precomputed ENU, not compute geo.
 

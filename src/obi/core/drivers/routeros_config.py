@@ -93,14 +93,15 @@ class RouterosConfigDriver:
     def _default_exec(self, host: str, command: str, timeout: float) -> str:
         """Open an SSH exec channel, run ``command``, return stdout. Password revealed only here."""
 
+        username, password = self._settings.login_for(host)  # 160: may depend on the range
         client = paramiko.SSHClient()
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         try:
             client.connect(
                 hostname=host,
                 port=self._settings.ssh_port,
-                username=self._settings.username,
-                password=self._settings.password.reveal(),
+                username=username,
+                password=password.reveal(),
                 timeout=timeout,
                 allow_agent=False,
                 look_for_keys=False,

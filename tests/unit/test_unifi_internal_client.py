@@ -98,3 +98,29 @@ def test_auth_failure_classifies_to_unifi_error() -> None:
         with pytest.raises(UnifiError) as exc:
             list(client.iter_events("qgjyvj7p", 0, 9_999_999_999_999))
     assert exc.value.outcome is SourceOutcome.AUTH_FAILED
+
+
+def test_an_api_key_replaces_the_login() -> None:
+    """168: no login, the key in the header, and one try when the controller refuses it."""
+
+    from obi.core.config import Secret
+
+    key = {"username": None, "password": None, "api_key": Secret("the-key")}
+    handler = _Handler()
+    keys: list[str | None] = []
+
+    def seen(request: httpx.Request) -> httpx.Response:
+        keys.append(request.headers.get("x-api-key"))
+        return handler(request)
+
+    with _client(seen, **key) as client:  # type: ignore[arg-type]
+        assert client.selected_sites() == {"Alder": "qgjyvj7p"}
+        assert len(list(client.iter_events("qgjyvj7p", 0, 1))) == 2
+    assert [path for _, path in handler.requests if "login" in path] == []
+    assert set(keys) == {"the-key"}
+
+    refused = _Handler(sys_status=401)
+    with _client(refused, **key) as client, pytest.raises(UnifiError) as caught:
+        client.fetch_events("qgjyvj7p", 0, 1)
+    assert caught.value.outcome is SourceOutcome.AUTH_FAILED
+    assert len(refused.requests) == 1 and "the-key" not in str(caught.value.detail)

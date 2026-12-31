@@ -262,6 +262,10 @@ export async function resolve(url, init = {}) {
     case '/api/audit.json': return auditAnswer(params);
     case '/api/watch.json': return json(await bundleJson('data/api/watch/index.json') ?? { store: 'absent', findings: [] });
     case '/api/radio.json': return json(await bundleJson('data/api/radio/index.json') ?? { store: 'absent', entries: [] });
+    case '/api/incidents.json': return json({ store: 'absent', new: 0, newest: 0, incidents: [], hint: "incidents aren't part of the demo" });
+    case '/api/push.json': return json({ enabled: false, key: null });
+    case '/api/push': return json({ error: 'not part of the demo' }, 404);
+    case '/api/incidents-seen': return json({ ok: true });
     case '/api/phy.json': return json(unavailable());
     case '/api/tool':
       return method === 'POST'

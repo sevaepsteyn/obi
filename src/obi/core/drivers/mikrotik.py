@@ -611,14 +611,15 @@ class MikrotikDriver:
         self._connect: ConnectFn = connect or self._default_connect
 
     def _default_connect(self, address: str, timeout: float) -> Connection:
+        settings = self._settings.for_address(address)  # 160: the login may depend on the range
         kwargs: dict[str, Any] = {
             "host": address,
-            "username": self._settings.username,
-            "password": self._settings.password.reveal(),
-            "port": self._settings.port,
+            "username": settings.username,
+            "password": settings.password.reveal(),
+            "port": settings.port,
             "timeout": timeout,
         }
-        if self._settings.use_tls:
+        if settings.use_tls:
             kwargs["ssl_wrapper"] = _ssl_wrapper
         return librouteros.connect(**kwargs)  # type: ignore[no-any-return]
 

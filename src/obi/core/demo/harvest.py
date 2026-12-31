@@ -258,6 +258,11 @@ def _harvest_config(raw: dict[str, Any], h: Harvest, words: frozenset[str]) -> N
         user = raw.get(section, {}).get("username")
         if isinstance(user, str):
             h.add_person(user, words)
+    for entry in raw.get("routeros", {}).get("credentials", []):  # 160: per-range logins
+        if isinstance(entry.get("username"), str):
+            h.add_person(entry["username"], words)
+        for value in _strings(entry.get("ranges")):
+            h.add_address(value)
     uisp = raw.get("uisp", {})
     for value in (*_strings(uisp.get("name_filter")), *_strings(uisp.get("ignore_names"))):
         h.add_name(value, words)

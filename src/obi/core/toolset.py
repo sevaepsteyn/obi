@@ -674,6 +674,60 @@ def _unifi_status(ctx: ToolContext, args: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _unifi_detail(ctx: ToolContext, args: dict[str, Any]) -> str:
+    from obi.core.drivers.unifi_detail import UnifiDetailReader, render_detail
+    from obi.core.engine import unifi_detail
+
+    settings = ctx.config.unifi_network
+    if settings is None:
+        return "No UniFi Network console is configured (add a [unifi-network] section)."
+    wanted = str(args.get("name_contains", "")).strip() or None
+    report = unifi_detail(
+        UnifiDetailReader(settings),
+        audit=ctx.audit,
+        console=settings.base_url,
+        name_filter=wanted or settings.name_filter,
+        timeout=settings.timeout,
+        reason=ctx.question or "chat unifi detail",
+    )
+    if report.outcome is not SourceOutcome.REACHABLE:
+        return f"UniFi console {report.outcome.value} ({report.detail}): nothing known right now."
+    if not report.devices:
+        partial = f" ({report.detail})" if report.detail else ""
+        return f"No UniFi devices{f' matching {wanted!r}' if wanted else ''}{partial}."
+    return render_detail(report)
+
+
+def _unifi_query(ctx: ToolContext, args: dict[str, Any]) -> str:
+    from obi.core.engine import unifi_query
+
+    settings = ctx.config.unifi_network
+    if settings is None:
+        return "No UniFi Network console is configured (add a [unifi-network] section)."
+
+    def number(key: str, default: float) -> float:
+        try:
+            return float(args.get(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    report = unifi_query(
+        settings,
+        str(args.get("kind", "")),
+        audit=ctx.audit,
+        tz=ctx.config.logs.tzinfo() if ctx.config.logs else UTC,
+        contains=str(args.get("contains", "")),
+        hours=number("hours", 24.0),
+        hours_ago=number("hours_ago", 0.0),
+        limit=int(number("limit", 50.0)),
+        reason=ctx.question or "chat unifi query",
+    )
+    if report.outcome is not SourceOutcome.REACHABLE:
+        return f"UniFi console {report.outcome.value} ({report.detail}): nothing known right now."
+    note = [f"PARTIAL: {report.detail}"] if report.detail else []
+    return "\n".join([*note, *report.lines]) or "Nothing matched."
+
+
 def _fmt_metric(sample: MetricSample) -> str:
     if sample.value is None:
         return f"{sample.name}=unavailable"
@@ -3375,12 +3429,9 @@ def build_tools() -> list[ToolDefinition]:
             },
             handler=_uisp_links,
         ),
-        # unifi_status (feature 011) DISABLED registry-wide — operator decision 2026-08-26:
-        # playa wifi is another team's system, so obi answers no live-UniFi questions on ANY
-        # surface for now (the posture that already kept it off radio/watch, widened to the
-        # whole registry). The `_unifi_status` handler, engine read, `obi unifi` CLI, UNIFI
-        # board, and UniFi log ingest all remain; to re-enable, re-add the ToolDefinition here
-        # (schema in git history) — the per-surface lists below never carried it.
+        # unifi_status (feature 011) is not in the registry — operator decision 2026-08-26: the wifi
+        # can be another team's system. An instance that owns its wifi opts in with
+        # [unifi-network] questions = true (163); see _unifi_tools below.
         ToolDefinition(
             name="snmp_metrics",
             description=(
@@ -4429,7 +4480,7 @@ def _radio_call(ctx: ToolContext, args: dict[str, Any]) -> str:
     from obi.core import service as svc
 
     try:
-        if not svc.service_state(svc.spec_for("radio")).loaded:
+        if not svc.service_state(svc.spec_for("radio", ctx.config.service)).loaded:
             return (
                 "error: the radio station is not running — nobody would be hailed. "
                 "Start it with `obi radio start`."
@@ -4558,6 +4609,107 @@ def _maybe_filter(tools: list[ToolDefinition], config: Any) -> list[ToolDefiniti
     return render_descriptions(kept, config)
 
 
+def _unifi_tools(config: Any) -> list[ToolDefinition]:
+    """The live UniFi read, only where ``[unifi-network] questions = true`` (163).
+
+    Read-only. Chat and MCP add it to the registry; the watcher and the radio never do: they pick
+    from static name lists that do not carry it.
+    """
+
+    unifi = getattr(config, "unifi_network", None) if config is not None else None
+    if unifi is None or not unifi.questions:
+        return []
+    from obi.core.drivers.unifi_query import KINDS
+
+    return [
+        ToolDefinition(
+            name="unifi_status",
+            description=(
+                "Fetch LIVE health for UniFi-managed devices (access points, switches) from the "
+                "UniFi controller; one read covers the configured site(s). Use for any question "
+                "about UniFi devices or the wifi equipment, and for the UniFi part of whole-fleet "
+                "questions ('what's down?', 'summarize the network'). There is no cached UniFi "
+                "roster. For traffic, client counts, radios or switch ports use unifi_detail. "
+                "Optional name filter."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "name_contains": {
+                        "type": "string",
+                        "description": (
+                            "Case-insensitive substring filter on UniFi device name. Omit for the "
+                            "whole fleet."
+                        ),
+                    }
+                },
+            },
+            handler=_unifi_status,
+        ),
+        ToolDefinition(
+            name="unifi_detail",
+            description=(
+                "LIVE wifi detail from the UniFi controller: per access point the traffic now and "
+                "since it started, wifi client counts (total, per radio, per network name), "
+                "channel and how busy it is, retries, and the upstream switch and PORT it is "
+                "plugged into; "
+                "per switch every port with speed, PoE power, traffic and the device on it. An "
+                "offline device shows the port it was last on. Use for 'which AP is busiest?', "
+                "'how many people are on wifi?', 'what port is that AP on?', 'why is wifi slow "
+                "here?'. Only now; for who the clients are, history and events use unifi_query."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "name_contains": {
+                        "type": "string",
+                        "description": (
+                            "Case-insensitive substring of the UniFi device's name. Omit for all."
+                        ),
+                    }
+                },
+            },
+            handler=_unifi_detail,
+        ),
+        ToolDefinition(
+            name="unifi_query",
+            description=(
+                "Ask the UniFi controller about: "
+                + "; ".join(f"'{kind}' = {what}" for kind, what in KINDS.items())
+                + ". 'contains' matches any part of a result line: a client's name, IP, MAC or "
+                "maker, an access point, a wifi name. The controller keeps 7 days. Use for 'who "
+                "is on that AP?', 'which client uses the most?', 'how busy was wifi last night?', "
+                "'why can't X connect?', 'which channels are crowded?'."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": list(KINDS)},
+                    "contains": {
+                        "type": "string",
+                        "description": "Case-insensitive text to look for. Omit for all.",
+                    },
+                    "hours": {
+                        "type": "number",
+                        "description": "Length of the window (default 24, at most 168). Not used "
+                        "by clients, networks and neighbours.",
+                    },
+                    "hours_ago": {
+                        "type": "number",
+                        "description": "How long ago the window ends (default 0 = now).",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Lines per site: default 50, at most 200.",
+                    },
+                },
+                "required": ["kind"],
+            },
+            handler=_unifi_query,
+        ),
+    ]
+
+
 def build_operator_tools(config: Any = None) -> list[ToolDefinition]:
     """The registry + obi's mutating tools: the decorative-lighting writes (constitution
     1.15.0) and the outbound-call originator (124, constitution 2.2.0).
@@ -4570,7 +4722,9 @@ def build_operator_tools(config: Any = None) -> list[ToolDefinition]:
     contract test.
     """
 
-    return _maybe_filter([*build_tools(), *_wled_write_tools(), *_radio_call_tools()], config)
+    return _maybe_filter(
+        [*build_tools(), *_unifi_tools(config), *_wled_write_tools(), *_radio_call_tools()], config
+    )
 
 
 #: The mutating extras build_operator_tools may add beyond the registry — the closed,
@@ -4621,6 +4775,17 @@ def build_chat_tools(config: Any = None) -> list[ToolDefinition]:
     return [
         tool for tool in build_operator_tools(config) if tool.name not in CHAT_EXCLUDED_TOOL_NAMES
     ]
+
+
+def build_shared_tools(config: Any = None) -> list[ToolDefinition]:
+    """The toolset for MCP over the network (162): the read-only registry minus the audit trail.
+
+    Its callers hold a shared token and are not necessarily the operator, so it starts from the
+    registry, which has no mutating tool, and drops the operator-only disclosure (105).
+    """
+
+    tools = [*build_tools(), *_unifi_tools(config)]
+    return [t for t in _maybe_filter(tools, config) if t.name != "audit_query"]
 
 
 # feature 014: the read-only subset the autonomous watcher exposes to its bounded investigation

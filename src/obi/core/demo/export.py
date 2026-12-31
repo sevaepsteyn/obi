@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
-from obi.core.demo import DemoError, ProfileError
+from obi.core.demo import DemoError, ProfileError, invented_wifi
 from obi.core.demo.routerview import router_view
 from obi.core.demo.routes import METRIC_WINDOWS, capture, data_path
 
@@ -416,6 +416,22 @@ def copy_assets(view: DatasetView, out_root: Path) -> int:
     return copied
 
 
+def add_invented_wifi(view: DatasetView, staging: Path) -> int:
+    """The example chats about the invented wifi, after the operator's own recordings (169)."""
+
+    chat = staging / "data" / "chat"
+    index = json.loads((chat / "index.json").read_text(encoding="utf-8"))
+    made = invented_wifi.recordings(view.now)
+    for recording in made:
+        _write(chat / f"{recording['id']}.json", recording)
+        index["recordings"].append(
+            {"id": recording["id"], "title": recording["title"], "surface": recording["surface"],
+             "turns": len(recording["turns"])}
+        )  # fmt: skip
+    _write(chat / "index.json", index)
+    return len(made)
+
+
 # --- the build ----------------------------------------------------------------------------------
 
 BUNDLE_FORMAT = 1
@@ -517,7 +533,8 @@ def _manifest(view: DatasetView, profile: ExportProfile, slices: dict[str, dict[
         # The snapshots this bundle ships: the shim answers any other /snapshots/* with a 404
         # itself (e.g. netbox-drift, which 134 excludes), without a network request.
         "snapshots": sorted(
-            p.name for p in (view.dataset / "state" / "obi" / "ar" / "snapshots").glob("*.json")
+            {"unifi.json"}
+            | {p.name for p in (view.dataset / "state/obi/ar/snapshots").glob("*.json")}
         ),
     }
 
@@ -561,8 +578,10 @@ def run_export(
             result.recordings, result.left_out = recordings(view, staging)
         if not (staging / "data" / "chat" / "index.json").exists():
             _write(staging / "data" / "chat" / "index.json", {"recordings": []})
+        result.recordings += add_invented_wifi(view, staging)
         state = "recordings"
         copy_assets(view, staging)
+        _write(staging / "data" / "snapshots" / "unifi.json", invented_wifi.snapshot(view.now))
         shutil.rmtree(scratch)
         _write(staging / "data" / "manifest.json",
                _manifest(view, profile, result.slices, result.recordings))  # fmt: skip

@@ -21,6 +21,7 @@ uv run obi chat "show the ip routes on core-gw-1 for 198.51.100.0/24"    # any l
 uv run obi chat "can core-gw-1 reach 8.8.8.8?"                           # ping/traceroute from a device
 uv run obi chat "what's the wind doing tonight?"                         # weather + NWS alerts
 uv run obi chat "how long is the gate wait time?"                        # gate travel time, as published
+uv run obi chat "why is wifi slow in the reading nook?"                  # live UniFi
 uv run obi chat --json "summarize the network" | jq .
 ```
 
@@ -33,6 +34,7 @@ Exit codes add `3` (model unreachable / no key) and `4` (no inventory — run `o
 | Mikrotik inventory | Persisted discovery inventory plus live reads ([routeros.md](./routeros.md)). |
 | `routeros_query`, `routeros_ping`, `routeros_traceroute` | A `print` of any RouterOS menu (`interface`, `ip/route`, `ip/firewall/filter`, wireless registrations, …) with filtering/field selection; bounded diagnostics run **from** a device. |
 | `uisp_status`, `uisp_links`, `siklu_status` | Live UISP controller read (one read covers the fleet; link state, signal, scores, frequency, distance — no cached roster, topology or rescan) and Siklu radio/link health ([vendors.md](./vendors.md)). |
+| `unifi_status`, `unifi_detail`, `unifi_query` | Wifi and switches, when `[unifi-network] questions = true`: clients, traffic, channels, switch ports, failed connections, events ([vendors.md](./vendors.md#unifi)). |
 | NetBox | **Documented** (intended) state: sites, roles, models, status, primary IPs. Documented status is never presented as reachability. |
 | `metrics_history` | Traffic **rates** (bps, average and peak) over any window, plus trends of interface errors, CPU, memory, temperature. See [metrics.md](./metrics.md). |
 | `snmp_metrics` | Live spot read: present-moment port state, and devices the collector doesn't target. |
@@ -45,6 +47,22 @@ Exit codes add `3` (model unreachable / no key) and `4` (no inventory — run `o
 | `backbone_rf_health`, `weather_observed`, `victoria_query`, `victoria_discover` | An external VictoriaMetrics stack, when `[victoria]` is configured. |
 
 Because chat sees both the discovered/live network and NetBox, it can **reconcile** them in one conversation: devices present-but-undocumented, documented-but-absent, or documented incorrectly. Whole-fleet questions consult every source and label each device.
+
+### Example: wifi questions
+
+An invented network, in the format obi answers in:
+
+![Why is wifi slow: two access points share a full channel](../images/chat-wifi.png)
+
+> **Which access point is busiest, and which switch port is it on?**
+>
+> **Reading Nook AP** in Library is the busiest: **24 wifi clients** and about **41 Mbps** down right now. It is plugged into **Library Switch, port 3**, at 1 Gbps and drawing 9.8 W.
+
+> **The patio access point is offline. Where is it plugged in, and when did it drop?**
+>
+> Patio AP was last on **Library Switch, port 7**. The controller lost it at **12:47** today. Port 7 itself went down a minute earlier, so start with the cable or the power at that port.
+
+Other questions that work: "who had trouble connecting today?", "which wifi networks do we have, and on which VLAN?", "what are the neighbours' access points using?", "what happened on the wifi last night?"
 
 ### Behaviour notes
 
@@ -134,7 +152,7 @@ What it serves:
 - It includes the audit trail tool `audit_query`, which is served **only** here — the trail is operator-only disclosure, so the conversational surfaces don't carry it.
 - It includes the portal lighting tools `wled_status` / `wled_set` / `wled_revert` (see [lighting.md](./lighting.md)). That allowlisted, snapshot-revertible lighting is the one write capability; network devices stay read-only with per-tool bounds.
 - Results carry the same redaction chat gets, and every call lands in the audit trail as `source="mcp"`.
-- The server is stdio-only: it does not listen on a port.
+- This server is stdio-only: it does not listen on a port. To share obi's tools over the network, see [below](#for-other-people-over-https).
 
 ### From another computer
 
@@ -145,3 +163,24 @@ claude mcp add --scope user obi -- ssh -T you@obi-host /path/to/obi/.venv/bin/ob
 ```
 
 For Claude Desktop, use `/usr/bin/ssh` as the `command` and the rest as `args`. The key gives a login on the obi machine, not only these tools, unless you restrict it in `authorized_keys`. Whoever connects has every tool above, including the audit trail.
+
+### For other people, over HTTPS
+
+The [web workspace](./web.md) can serve MCP at `/mcp`, so nobody needs a login on the obi machine. Set a token and restart it (`obi web restart`):
+
+```toml
+[web]
+mcp_token = "at least 8 characters, no spaces"   # unset: /mcp does not exist
+```
+
+Each person then adds it to Claude Code:
+
+```bash
+claude mcp add --scope user --transport http obi https://obi.example.net/mcp --header "Authorization: Bearer <token>"
+```
+
+- **What they get:** the read-only tools. Lighting, radio calls and the audit trail stay with the stdio server. Stored router configs (secrets removed) are included, and so are your network notes and what obi remembers, so treat the token as access to your network's design.
+- **One shared token:** the audit trail records each call, not who made it. To shut someone out, change the token for everyone.
+- **Use a long random token** if the name can be reached from the internet: `openssl rand -hex 24`. After several wrong tokens, `/mcp` refuses everyone for up to 5 minutes; the workspace's own sign-in is not affected.
+- **Certificate:** Claude must trust it. obi's own is self-signed, so put a reverse proxy with a real certificate in front.
+- The token opens only `/mcp`, and the workspace password does not open `/mcp`.

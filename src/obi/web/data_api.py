@@ -43,6 +43,7 @@ if TYPE_CHECKING:
         RadioSettings,
         SnmpHistorySettings,
     )
+    from obi.core.incidents.inbox import Desk
 
 _WINDOW_RE = re.compile(r"^(\d+)([mhd])$")
 _WINDOW_UNITS = {"m": "minutes", "h": "hours", "d": "days"}
@@ -547,6 +548,138 @@ def handle_watch_request(
         "findings": [finding_to_dict(finding, display_tz=display_tz) for finding in findings],
         "hint": None,
     }, head_only=head_only)
+
+
+# --- the incident inbox (feature 164): the service's own store, never a device ------------------
+
+_MAX_SEEN_BODY_BYTES = 16_384
+
+
+def _incident_desk(config: Config | None) -> Desk | None:
+    if config is None or config.incidents is None:
+        return None
+    from obi.core.incidents.inbox import Desk
+    from obi.core.incidents.service import incidents_db
+
+    return Desk(incidents_db(config), config.logs.tzinfo() if config.logs else UTC)
+
+
+def handle_incidents_request(
+    handler: BaseHTTPRequestHandler, config: Config | None, *, head_only: bool = False
+) -> None:
+    """Serve one ``GET/HEAD /api/incidents.json``: the inbox, with what nobody has seen yet."""
+
+    from obi.core.incidents.inbox import to_dict
+
+    desk = _incident_desk(config)
+    inbox = desk.read(int(_now(UTC).timestamp() * 1e6)) if desk is not None else None
+    if desk is None or inbox is None:
+        hint = (
+            "incidents are off: add an [incidents] section to the config" if desk is None
+            else "nothing recorded yet: obi incidents start"
+        )  # fmt: skip
+        payload = {"store": "absent", "new": 0, "newest": 0, "incidents": [], "hint": hint}
+    else:
+        payload = {"store": "ok", **to_dict(inbox, desk.tz)}
+    _send_json(handler, 200, payload, head_only=head_only)
+
+
+def handle_incidents_seen_request(handler: BaseHTTPRequestHandler, config: Config | None) -> None:
+    """Serve one ``POST /api/incidents-seen``: ``{"incidents": {id: last news id}, "seen": bool}``.
+
+    It moves the inbox's read marks and nothing else.
+    """
+
+    try:
+        length = int(handler.headers.get("Content-Length") or 0)
+    except ValueError:
+        length = 0
+    if not 0 < length <= _MAX_SEEN_BODY_BYTES:
+        handler.close_connection = True  # the body stays unread on the socket
+        _send_json(handler, 400, {"error": "expected a JSON object body"}, head_only=False)
+        return
+    try:
+        body = json.loads(handler.rfile.read(length))
+        upto = {str(name): int(number) for name, number in body["incidents"].items()}
+        seen = body.get("seen", True)
+        if not isinstance(seen, bool) or any(not 0 <= n < 2**63 for n in upto.values()):
+            raise ValueError
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        _send_json(handler, 400, {"error": "expected {incidents: {id: number}, seen: bool}"},
+                   head_only=False)  # fmt: skip
+        return
+    desk = _incident_desk(config)
+    if desk is not None:
+        desk.mark(upto, int(_now(UTC).timestamp() * 1e6), seen=seen)
+    _send_json(handler, 200, {"ok": True}, head_only=False)
+
+
+# --- push notifications (feature 166): which devices the incident service tells -------------------
+
+
+def handle_push_request(
+    handler: BaseHTTPRequestHandler, config: Config | None, *, head_only: bool = False
+) -> None:
+    """Serve one ``GET/HEAD /api/push.json``: whether push is on, and the key a browser needs."""
+
+    key = None
+    if config is not None and config.incidents is not None and config.incidents.push_contact:
+        from obi.core.incidents.push import public_key
+        from obi.core.incidents.service import push_key
+
+        key = public_key(push_key(config))
+    _send_json(handler, 200, {"enabled": key is not None, "key": key}, head_only=head_only)
+
+
+def handle_push_device_request(handler: BaseHTTPRequestHandler, config: Config | None) -> None:
+    """Serve one ``POST /api/push``: ``{"subscription": …, "label": str, "on": bool}``.
+
+    It signs this browser up or off. The incident service does the sending.
+    """
+
+    from hashlib import sha256
+
+    try:
+        length = int(handler.headers.get("Content-Length") or 0)
+    except ValueError:
+        length = 0
+    if not 0 < length <= _MAX_SEEN_BODY_BYTES:
+        handler.close_connection = True
+        _send_json(handler, 400, {"error": "expected a JSON object body"}, head_only=False)
+        return
+    raw = handler.rfile.read(length)
+    if config is None or config.incidents is None or not config.incidents.push_contact:
+        _send_json(handler, 404, {"error": "push notifications are off"}, head_only=False)
+        return
+
+    from obi.core.incidents.inbox import SHARED
+    from obi.core.incidents.push import MAX_DEVICES, PushError, check_subscription
+    from obi.core.incidents.service import incidents_db
+    from obi.core.incidents.store import IncidentStore
+
+    try:
+        body = json.loads(raw)
+        keys = check_subscription(body.get("subscription"))
+        label = "".join(c for c in str(body.get("label") or "") if c.isprintable())[:60]
+        on = body.get("on", True)
+    except (PushError, ValueError, AttributeError) as exc:
+        _send_json(handler, 400, {"error": str(exc)}, head_only=False)
+        return
+    name = sha256(keys[0].encode()).hexdigest()[:8]
+    store = IncidentStore(incidents_db(config))
+    try:
+        if on is not True:
+            store.remove_device(name)
+        elif len(store.devices()) >= MAX_DEVICES:
+            _send_json(handler, 409, {"error": "too many devices: obi incidents devices"},
+                       head_only=False)  # fmt: skip
+            return
+        else:
+            store.add_device(name, SHARED, label or "a browser", keys,
+                             int(_now(UTC).timestamp() * 1e6))  # fmt: skip
+    finally:
+        store.close()
+    _send_json(handler, 200, {"ok": True, "id": name}, head_only=False)
 
 
 # --- GET /api/inventory.json (feature 040): the saved discovery roster ---------------------------

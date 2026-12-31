@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, tzinfo
 
 from obi.core.incidents.engine import Incident
-from obi.core.incidents.history import describe_origin
+from obi.core.incidents.history import describe_origin, list_places
 
 HOUR_US = 3_600_000_000
 RECUR_DAYS = 30
@@ -97,8 +97,8 @@ def opening(incident: Incident, recurrence: Recurrence, tz: tzinfo) -> str:
     over = incident.recovered_us is not None and not incident.down
     lines = [headline(incident, tz)]
     if incident.behind:
-        lines.append(f"Cut off behind it: {escape(', '.join(incident.behind))}")
-    if incident.origin_kind in ("none", "hub"):
+        lines.append(f"Cut off behind it: {escape(list_places(incident.behind))}")
+    if incident.origin_kind in ("none", "hub", "homes"):
         named = [m.item.replace("~", " - ") for m in incident.members.values() if m.backbone]
         more = f" and {len(named) - 8} more" if len(named) > 8 else ""
         lines.append(f"Affected: {escape(', '.join(named[:8]))}{more}")

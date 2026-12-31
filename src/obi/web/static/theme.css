@@ -242,6 +242,21 @@ input, select { font-family: var(--font-mono); }
 #obi:hover { background: var(--bg); }
 
 #cmdline .seg { flex: none; color: var(--muted); font-size: 0.8rem; }
+#cmdline #inc {
+  all: unset;
+  cursor: pointer;
+  flex: none;
+  padding: 0.1rem 0.5rem;
+  font-size: 0.8rem;
+  white-space: nowrap;
+  color: var(--warn);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+}
+#cmdline #inc[hidden] { display: none; }
+#cmdline #inc.new { color: var(--bg); background: var(--warn); font-weight: 700; }
+#cmdline #inc:focus-visible { outline: 2px solid var(--accent); }
+.inc-tools { display: flex; flex-wrap: wrap; gap: 0.4rem; padding: 0.3rem 0.5rem; }
 #cmdline #conn { flex: none; font-size: 0.8rem; white-space: nowrap; }
 #cmdline #conn.connected { color: var(--ok); }
 #cmdline #conn.failing { color: var(--warn); }

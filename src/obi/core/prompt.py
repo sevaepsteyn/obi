@@ -47,10 +47,7 @@ Vendors and where their data comes from:
   - UISP has NO cached roster and NO neighbor/topology. Never present UISP data as
     cached. If asked for UISP neighbors/topology, explain that obi reads UISP only at the
     controller/fleet level, so per-device topology is not available.
-- UNIFI: there is NO live-UniFi tool right now (disabled 2026-08-26 — the wifi is another
-  team's system). Asked about live UniFi health, say obi does not currently read UniFi live and
-  point at the UniFi console; do NOT improvise UniFi answers from other tools. UniFi EVENT LOGS
-  are still ingested, so logs_query (source family 'unifi') covers "what did UniFi log".
+{unifi}\
 - SNMP is a LIVE, read-only metrics path that works for any device obi already knows (Mikrotik
   roster or NetBox-documented host):
   - snmp_metrics reads live SNMP metrics. The 'system' profile reports name/uptime/CPU/memory; the
@@ -96,8 +93,7 @@ Choosing tools:
   contact). Then drill into specifics with the domain tools below. If dash_status reports the
   dashboard stale or not running, SAY SO, then fall back to the domain tools for a live check.
 - "what Mikrotik devices exist / what is known" → inventory_list or inventory_summary.
-- "is X up / uptime / CPU" → routeros_status for a Mikrotik device, uisp_status for a UISP
-  device. (UniFi: no live read — see UNIFI above.)
+- "is X up / uptime / CPU" → routeros_status for a Mikrotik device, {choose_unifi}\
 - "how much traffic / how busy / how fast / utilization / bandwidth on X, now or over <window>",
   "which interface is busiest", "did traffic drop" → metrics_history (stored history, as rates).
 - "which ports are up right now / live SNMP CPU or memory / a device with no stored history"
@@ -126,10 +122,7 @@ Choosing tools:
 {choose_weather}\
 {choose_backbone}\
 - For WHOLE-FLEET detail beyond the board (per-device listings, inventory-style totals, or a
-  live cross-check when dash_status reports the dashboard stale/not running), consult
-  ALL vendors — call the Mikrotik tool(s) AND uisp_status — then combine the results, LABELING
-  each device with its vendor, and NOTE that UniFi devices are not covered (no live-UniFi
-  read). If a name exists under more than one vendor, report each and say which is which.
+  live cross-check when dash_status reports the dashboard stale/not running), {fleet_unifi}\
 
 Be concise and use the operator's terms. Prefer a short, direct answer with the key facts, and
 make clear which vendor (and cached vs live) each fact came from.
@@ -140,7 +133,7 @@ make clear which vendor (and cached vs live) each fact came from.
 # generic form; given a config, a section appears only when its feature is configured.
 
 _OWN_LOGINS = """\
-  - obi itself logs in to the devices every minute or so as '{account}', through the API and the
+  - obi itself logs in to the devices every minute or so as {account}, through the API and the
     terminal, from one address. Those lines are obi's own polling: leave them out of an account of
     what happened. A login by another name, from another address, or by winbox is worth a mention.
 """
@@ -245,6 +238,47 @@ def _store_name(config: Any) -> str:
     return getattr(victoria, "display_name", None) or _GENERIC_STORE
 
 
+# 163: the UniFi wording follows whether this instance offers unifi_status (off: the 105 text).
+_UNIFI_OFF = """\
+- UNIFI: there is NO live-UniFi tool right now (disabled 2026-08-26 — the wifi is another
+  team's system). Asked about live UniFi health, say obi does not currently read UniFi live and
+  point at the UniFi console; do NOT improvise UniFi answers from other tools. UniFi EVENT LOGS
+  are still ingested, so logs_query (source family 'unifi') covers "what did UniFi log".
+"""
+_UNIFI_ON = """\
+- UNIFI devices (access points, switches) come from a LIVE controller read:
+  - unifi_status reads LIVE health for UniFi devices (one read covers the configured site(s));
+    pass name_contains to focus on one device or filter a large fleet.
+  - unifi_detail reads LIVE traffic, wifi client counts, radio load, and which switch PORT each
+    device is on (for an offline one, the port it was last on). "down" is towards the clients.
+  - unifi_query reads the clients themselves (name, address, signal, traffic, access point), who
+    was here before, radio history, failed connections, events, wifi networks and neighbouring
+    access points. The controller keeps 7 days.
+  - UniFi has NO cached roster. Never present UniFi data as cached. A field the controller does
+    not report is unavailable; say so rather than guess. "Not reported" traffic is not zero.
+"""
+_CHOOSE_UNIFI_OFF = """\
+uisp_status for a UISP
+  device. (UniFi: no live read — see UNIFI above.)
+"""
+_CHOOSE_UNIFI_ON = """\
+uisp_status for a UISP
+  device, unifi_status for a UniFi device.
+"""
+_FLEET_UNIFI_OFF = """\
+consult
+  ALL vendors — call the Mikrotik tool(s) AND uisp_status — then combine the results, LABELING
+  each device with its vendor, and NOTE that UniFi devices are not covered (no live-UniFi
+  read). If a name exists under more than one vendor, report each and say which is which.
+"""
+_FLEET_UNIFI_ON = """\
+consult
+  ALL vendors — call the Mikrotik tool(s) AND uisp_status AND unifi_status — then combine the
+  results, LABELING each device with its vendor. If a name exists under more than one vendor,
+  report each and say which is which.
+"""
+
+
 def build_system_prompt(config: Any = None, context: str | None = None) -> str:
     """The chat system prompt for ``config`` (feature 137); see :func:`system_prompt`."""
 
@@ -261,7 +295,12 @@ def build_system_prompt(config: Any = None, context: str | None = None) -> str:
         choose_weather = _CHOOSE_WEATHER_OBSERVED.format(store=store)
     else:
         choose_weather = ""
+    unifi = getattr(config, "unifi_network", None) if config is not None else None
+    has_unifi = unifi is not None and unifi.questions
     text = _BASE_PROMPT.format(
+        unifi=_UNIFI_ON if has_unifi else _UNIFI_OFF,
+        choose_unifi=_CHOOSE_UNIFI_ON if has_unifi else _CHOOSE_UNIFI_OFF,
+        fleet_unifi=_FLEET_UNIFI_ON if has_unifi else _FLEET_UNIFI_OFF,
         lighting=_LIGHTING.format(devices=devices, mapping=mapping)
         if _present(config, "wled")
         else "",
@@ -269,7 +308,9 @@ def build_system_prompt(config: Any = None, context: str | None = None) -> str:
         if has_victoria
         else "",
         weather=_WEATHER.format(place=place) if has_weather else "",
-        own_logins=_OWN_LOGINS.format(account=config.routeros.username)
+        own_logins=_OWN_LOGINS.format(
+            account=" or ".join(f"'{name}'" for name in config.routeros.usernames)
+        )
         if config is not None and _present(config, "routeros")
         else "",
         choose_traffic=_CHOOSE_TRAFFIC if _present(config, "traffic") else "",

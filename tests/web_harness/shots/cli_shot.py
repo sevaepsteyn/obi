@@ -65,6 +65,15 @@ SHOTS: dict[str, Shot] = {
     "cli-config": Shot(
         ("configs history tamarack-gw", "configs diff tamarack-gw"), columns=120, rows=24
     ),
+    "cli-unifi-detail": Shot(("unifi detail",), columns=132, rows=34),
+    "cli-unifi-query": Shot(
+        (
+            "unifi query radio_history",
+            "unifi query connection_problems",
+            "unifi query events",
+        ),
+        columns=142,
+    ),
     "cli-audit": Shot(
         ("audit stats --since 24h", "audit list --kind tool_call --since 12h --limit 8"),
         columns=126,
@@ -90,6 +99,13 @@ _dt.datetime = _Shifted
 def _refuse(*a, **k): raise OSError("cli_shot: network is blocked")
 socket.socket.connect = socket.socket.connect_ex = socket.socket.sendto = _refuse
 socket.getaddrinfo = socket.create_connection = _refuse
+if sys.argv[1] == "unifi":  # the demo's made-up controller answers (169)
+    from obi.core.demo import invented_wifi
+    from obi.core.drivers.unifi_detail import UnifiApi
+    _answer = invented_wifi.controller(_time.time())
+    def _made_up(self, settings, *, get=None):
+        self._settings, self.get = invented_wifi.SETTINGS, _answer
+    UnifiApi.__init__ = _made_up
 if sys.argv[1:3] == ["dash", "tui"]:  # one frame of the full-screen view, not a session
     from rich.console import Console, Group
     from obi.cli.dash_tui import View, frame

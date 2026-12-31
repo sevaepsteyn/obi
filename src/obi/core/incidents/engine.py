@@ -7,6 +7,7 @@ when obi learned something, ``Event.at_us`` when it happened; they differ when l
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -94,7 +95,7 @@ class Incident:
     changed_us: int
     state: str = GATHERING
     members: dict[str, Member] = field(default_factory=dict)
-    origin_kind: str = "none"  # site | link | device | hub | view | internet | none
+    origin_kind: str = "none"  # site | link | device | homes | hub | view | internet | none
     origin: str = ""
     behind: tuple[str, ...] = ()
     told: set[str] = field(default_factory=set)  # sites the operator already knows are affected
@@ -279,13 +280,13 @@ class Engine:
             internet = "internet" in incident.members
             local = not internet and event.place.kind != "internet"
             burst = apart <= rules.burst_us and any(
-                local and sites & set(m.sites) for m in incident.members.values()
+                local and self._near(sites) & self._near(m.sites) for m in incident.members.values()
             )
             if internet and event.source == "controller" and incident.members["internet"].down:
                 burst = True  # the cloud controller cannot see anything now
             if apart <= rules.wide_us:
                 blind = incident.origin_kind == "internet" and event.source == "controller"
-                burst = burst or blind or len(incident.cut) >= rules.wide_sites
+                burst = burst or blind or len(self._towers(incident.cut)) >= rules.wide_sites
             if same or (burst and not finished):
                 found.append(incident)
         # Already explained by an outage: that settles it, and joins nothing else to it.
@@ -293,6 +294,17 @@ class Engine:
         # A failure the routers saw too is not the controller losing sight of it.
         seen = [i for i in found if "internet" not in i.members]
         return inside or seen or found
+
+    def _towers(self, sites: frozenset[str]) -> frozenset[str]:
+        """Without the home routers among them: they follow their site and prove nothing."""
+
+        return sites - self.sites.homes.keys()
+
+    def _near(self, sites: Iterable[str]) -> set[str]:
+        """Home routers of one site that fail together have a common cause: treat them as one."""
+
+        homes = self.sites.homes
+        return {f"homes:{homes[s]}" if s in homes else s for s in sites}
 
     def _merge(self, source: Incident, target: Incident, now_us: int) -> list[Effect]:
         for item, member in source.members.items():
@@ -409,7 +421,7 @@ class Engine:
             return effects
         effects.append(Effect("update", incident.id, "changed"))
         incident.read_us = now_us + self.rules.read_quiet_us
-        grown = incident.cut - incident.told
+        grown = self._towers(incident.cut) - incident.told
         incident.told |= grown
         if incident.down and grown and not incident.flapping:
             effects.append(Effect("reply", incident.id, f"now also {', '.join(sorted(grown))}"))
@@ -422,7 +434,9 @@ class Engine:
             return False
         if not any(not m.down for m in incident.members.values()):
             return False
-        return not incident.cut & self.sites.cut_off(self._failed(), self._dark(incident))
+        # A home router may stay off, or start slowly, after its site is back.
+        lost = self._towers(incident.cut) or incident.cut
+        return not lost & self.sites.cut_off(self._failed(), self._dark(incident))
 
     def _hand_over(self, incident: Incident, now_us: int) -> None:
         """What is still down after an outage becomes an incident of its own."""
@@ -460,6 +474,8 @@ class Engine:
         cut = self.sites.cut_off(everything, self._dark(incident)) - self.sites.cut_off(
             self._failed(without=incident)
         )
+        if not self._towers(cut):
+            cut = frozenset()  # home routers alone are not an outage of the network
         # What another incident has lost since is not this one's doing.
         for other in self.incidents:
             lost = other is not incident and other.state in LIVE and other.cut
@@ -506,6 +522,8 @@ class Engine:
             incident.origin_kind, incident.origin = "link", "~".join(sorted(shared))
         elif len(shared) == 1:
             incident.origin_kind, incident.origin = "hub", next(iter(shared))
+        elif len(near := self._near(s for m in failed for s in m.sites)) == 1:
+            incident.origin_kind, incident.origin = "homes", next(iter(near)).removeprefix("homes:")
         else:
             incident.origin_kind, incident.origin = "none", ""
 
@@ -567,7 +585,7 @@ class Engine:
             blind = incident.origin_kind == "internet" and all(
                 s.source == "controller" for m in other.members.values() for s in m.sensors.values()
             )
-            wide = blind or len(incident.cut) >= self.rules.wide_sites
+            wide = blind or len(self._towers(incident.cut)) >= self.rules.wide_sites
             if wide and abs(other.first_us - incident.first_us) <= self.rules.wide_us:
                 effects += self._merge(other, incident, now_us)
                 continue

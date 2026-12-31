@@ -8,6 +8,12 @@ status, probes real liveness (a ``/healthz`` GET for the web server, a heartbeat
 listener), and reads the cron collectors' freshness. All logic lives here; the CLI verbs are thin
 adapters (Constitution Principle III).
 
+Feature 159 adds the headless form (``[service] headless``): the same job as a *system* LaunchDaemon
+that runs as this account from boot, with nobody logged in. Only an administrator can install or
+remove one, and obi never runs as root: it writes the plist into its own state folder and returns
+the ``sudo`` commands that put it in place. Status needs no rights, and restart ends the account's
+own process, which launchd starts again.
+
 macOS-only at the ``launchctl`` boundary; the pure helpers (plist render, status parse, heartbeat
 interpretation, collector freshness, the worktree guard) are platform-independent and unit-tested
 without a Mac.
@@ -19,19 +25,25 @@ import contextlib
 import json
 import os
 import plistlib
+import pwd
+import re
+import shlex
+import signal
+import socket
 import ssl
 import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from http.client import HTTPSConnection
 from pathlib import Path
 
-from obi.core.config import default_service_dir
+from obi.core.config import ServiceSettings, default_service_dir, valid_instance_name
 
 LAUNCH_AGENTS_DIR = Path.home() / "Library" / "LaunchAgents"
+LAUNCH_DAEMONS_DIR = Path("/Library/LaunchDaemons")
 
 THROTTLE_INTERVAL = 10  # seconds; bounds launchd restart frequency so a bad config can't crash-loop
 HEARTBEAT_INTERVAL = 15.0  # seconds between listener heartbeats while connected
@@ -69,78 +81,90 @@ class ServiceSpec:
     """The static description of one supervised daemon (see specs/081 data-model)."""
 
     name: str  # "slack" / "web" — the CLI namespace
-    label: str  # "com.obi.slack" / "com.obi.web" — launchd label + plist basename
+    label: str  # "com.obi.web", or "com.obi.<instance>.web" — launchd label + plist basename
     verb: tuple[str, ...]  # foreground args appended to the obi exec, e.g. ("slack", "run")
     log_path: Path  # StandardOut/ErrPath — the existing daemon log
     kind: ServiceKind
+    headless: bool = False  # 159: a system LaunchDaemon instead of a LaunchAgent
 
     @property
     def plist_path(self) -> Path:
-        return LAUNCH_AGENTS_DIR / f"{self.label}.plist"
+        folder = LAUNCH_DAEMONS_DIR if self.headless else LAUNCH_AGENTS_DIR
+        return folder / f"{self.label}.plist"
+
+    @property
+    def draft_path(self) -> Path:
+        """Where the headless plist waits for an administrator to install it."""
+
+        return default_service_dir() / f"{self.label}.plist"
 
     @property
     def heartbeat_path(self) -> Path:
         return default_service_dir() / f"{self.name}.heartbeat.json"
 
 
-def slack_spec() -> ServiceSpec:
+def account_name() -> str:
+    return pwd.getpwuid(os.getuid()).pw_name
+
+
+def _label(name: str, service: ServiceSettings | None) -> str:
+    if service is None or (service.instance is None and not service.headless):
+        return f"com.obi.{name}"
+    instance = service.instance or account_name()
+    if not valid_instance_name(instance):
+        raise ServiceError(
+            f"the account name {instance!r} cannot be part of a service name — "
+            "set [service] instance (letters, digits, '-', '_')."
+        )
+    return f"com.obi.{instance}.{name}"
+
+
+def _spec(
+    kind: ServiceKind, verb: str, log_name: str, service: ServiceSettings | None
+) -> ServiceSpec:
     return ServiceSpec(
-        name="slack",
-        label="com.obi.slack",
-        verb=("slack", "run"),
-        log_path=_state_dir() / "slack.log",
-        kind=ServiceKind.SLACK,
+        name=kind.value,
+        label=_label(kind.value, service),
+        verb=(kind.value, verb),
+        log_path=_state_dir() / log_name,
+        kind=kind,
+        headless=service is not None and service.headless,
     )
 
 
-def web_spec() -> ServiceSpec:
-    return ServiceSpec(
-        name="web",
-        label="com.obi.web",
-        verb=("web", "serve"),
-        log_path=_state_dir() / "web-serve.log",
-        kind=ServiceKind.WEB,
-    )
+# Without settings a spec has the first instance's names; its log and heartbeat paths are the same
+# either way, so callers that only read those need not pass any.
 
 
-def radio_spec() -> ServiceSpec:
+def slack_spec(service: ServiceSettings | None = None) -> ServiceSpec:
+    return _spec(ServiceKind.SLACK, "run", "slack.log", service)
+
+
+def web_spec(service: ServiceSettings | None = None) -> ServiceSpec:
+    return _spec(ServiceKind.WEB, "serve", "web-serve.log", service)
+
+
+def radio_spec(service: ServiceSettings | None = None) -> ServiceSpec:
     # feature 088: the walkie-talkie station daemon. Continuous audio capture + on-device
     # transcription — the ProcessType Standard rule below is load-bearing for it (darwin-bg
     # would starve the capture pipeline exactly like the 13s-vs-1.4s git reads).
-    return ServiceSpec(
-        name="radio",
-        label="com.obi.radio",
-        verb=("radio", "run"),
-        log_path=_state_dir() / "radio.log",
-        kind=ServiceKind.RADIO,
-    )
+    return _spec(ServiceKind.RADIO, "run", "radio.log", service)
 
 
-def incidents_spec() -> ServiceSpec:
+def incidents_spec(service: ServiceSettings | None = None) -> ServiceSpec:
     # feature 145: groups failures into incidents; stage "silent" records and sends nothing.
-    return ServiceSpec(
-        name="incidents",
-        label="com.obi.incidents",
-        verb=("incidents", "run"),
-        log_path=_state_dir() / "incidents.log",
-        kind=ServiceKind.INCIDENTS,
-    )
+    return _spec(ServiceKind.INCIDENTS, "run", "incidents.log", service)
 
 
-def spec_for(name: str) -> ServiceSpec:
-    if name == "slack":
-        return slack_spec()
-    if name == "web":
-        return web_spec()
-    if name == "radio":
-        return radio_spec()
-    if name == "incidents":
-        return incidents_spec()
+def spec_for(name: str, service: ServiceSettings | None = None) -> ServiceSpec:
+    for spec in all_specs(service):
+        if spec.name == name:
+            return spec
     raise ServiceError(f"unknown service {name!r}")  # pragma: no cover — CLI passes a known name
 
 
-def all_specs() -> list[ServiceSpec]:
-    return [slack_spec(), web_spec(), radio_spec(), incidents_spec()]
+def all_specs(service: ServiceSettings | None = None) -> list[ServiceSpec]:
+    return [slack_spec(service), web_spec(service), radio_spec(service), incidents_spec(service)]
 
 
 # --------------------------------------------------------------------------------------------------
@@ -212,10 +236,13 @@ def render_plist(
     Carries NO secret — the daemon reads ``~/.config/obi/config.toml`` at runtime. PATH includes the
     venv bin (so ``obi`` resolves its own siblings) and ``/usr/bin`` (so ``obi web serve`` can shell
     out to ``openssl``). ``KeepAlive`` + ``ThrottleInterval`` give crash-restart without a
-    crash-loop; ``RunAtLoad`` is the start-at-login policy.
+    crash-loop; ``RunAtLoad`` is the start-at-login policy (headless: start at boot). A headless
+    plist also names the account to run as, and the login variables no session provides.
     """
 
     env: dict[str, str] = {"PATH": f"{obi_exec.resolve().parent}:{_SYSTEM_PATH}"}
+    if spec.headless:
+        env.update(HOME=str(Path.home()), USER=account_name(), LOGNAME=account_name())
     env.update(environment)  # operator escape hatch wins (e.g. an env-based API key)
     plist: dict[str, object] = {
         "Label": spec.label,
@@ -234,11 +261,13 @@ def render_plist(
         "ProcessType": "Standard",
         "EnvironmentVariables": env,
     }
+    if spec.headless:
+        plist["UserName"] = account_name()
     return plistlib.dumps(plist)
 
 
 # --------------------------------------------------------------------------------------------------
-# launchctl wrappers (gui/<uid> domain)
+# launchctl wrappers (gui/<uid> domain; system for a headless service)
 # --------------------------------------------------------------------------------------------------
 
 
@@ -247,7 +276,7 @@ def _domain_target() -> str:
 
 
 def _service_target(spec: ServiceSpec) -> str:
-    return f"gui/{os.getuid()}/{spec.label}"
+    return f"system/{spec.label}" if spec.headless else f"{_domain_target()}/{spec.label}"
 
 
 def _launchctl(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -390,10 +419,183 @@ def uninstall(spec: ServiceSpec) -> None:
 
 def restart(spec: ServiceSpec) -> LaunchdState:
     require_macos()
+    if spec.headless:
+        return _restart_headless(spec)
     if print_service(spec) is None:
         raise ServiceError(f"{spec.label} is not loaded — run `obi {spec.name} start` first.")
     kickstart(spec, restart=True)
     return service_state(spec)
+
+
+# --------------------------------------------------------------------------------------------------
+# Headless form (feature 159)
+# --------------------------------------------------------------------------------------------------
+
+_SECRET_NAME = re.compile(r"key|token|secret|passw|credential", re.IGNORECASE)
+KILL_AFTER = 20.0  # seconds a process may take to end before it is killed (launchd's own default)
+RESTART_WAIT = 45.0  # KILL_AFTER, then launchd's ThrottleInterval, then some room
+
+
+@dataclass(frozen=True)
+class HeadlessPlan:
+    """What stands between this service and its headless form. No commands: it is in place."""
+
+    state: LaunchdState
+    commands: list[str]  # for an administrator, in order
+
+
+def _read_plist(path: Path) -> dict[str, object]:
+    try:
+        data = plistlib.loads(path.read_bytes())
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _screen_session_forms(spec: ServiceSpec) -> list[ServiceSpec]:
+    """This account's LaunchAgent copies of a headless service that are loaded or on disk."""
+
+    labels = dict.fromkeys((f"com.obi.{spec.name}", spec.label))
+    forms = [replace(spec, label=label, headless=False) for label in labels]
+    return [f for f in forms if f.plist_path.exists() or print_service(f) is not None]
+
+
+def plan_headless(
+    spec: ServiceSpec, *, obi_exec: Path, environment: dict[str, str], workdir: Path
+) -> HeadlessPlan:
+    """Write the plist draft and say which administrator commands are still needed.
+
+    Changes nothing outside this account's own state folder.
+    """
+
+    require_macos()
+    secrets = sorted(name for name in environment if _SECRET_NAME.search(name))
+    if secrets:
+        raise ServiceError(
+            f"[service] environment has {', '.join(secrets)}: a headless service's definition is "
+            "readable by every account on this Mac. Move the value to its own config section."
+        )
+    owner = _read_plist(spec.plist_path).get("UserName")
+    if owner is not None and owner != account_name():
+        raise ServiceError(
+            f"{spec.label} already belongs to the account {owner!r} — "
+            "choose another [service] instance."
+        )
+
+    wanted = render_plist(
+        spec, obi_exec=obi_exec, run_at_login=True, environment=environment, workdir=workdir
+    )
+    state = service_state(spec)
+    try:
+        current = spec.plist_path.read_bytes() == wanted
+    except OSError:
+        current = False
+
+    commands: list[str] = []
+    for old in _screen_session_forms(spec):
+        if print_service(old) is not None:
+            commands.append(shlex.join(["sudo", "launchctl", "bootout", _service_target(old)]))
+        if old.plist_path.exists():
+            commands.append(shlex.join(["sudo", "rm", str(old.plist_path)]))
+    if not current:
+        spec.draft_path.parent.mkdir(parents=True, exist_ok=True)
+        spec.draft_path.write_bytes(wanted)
+        commands.append(
+            shlex.join(
+                ["sudo", "install", "-o", "root", "-g", "wheel", "-m", "644"]
+                + [str(spec.draft_path), str(spec.plist_path)]
+            )
+        )
+    if not (current and state.loaded):
+        # launchd would create a missing log as root; this account must be able to manage it.
+        spec.log_path.parent.mkdir(parents=True, exist_ok=True)
+        spec.log_path.touch()
+        target = _service_target(spec)
+        if state.loaded:  # bootout returns before the old process has gone
+            commands.append(shlex.join(["sudo", "launchctl", "bootout", target]) + "; sleep 5")
+        commands.append(shlex.join(["sudo", "launchctl", "enable", target]))
+        commands.append(
+            shlex.join(["sudo", "launchctl", "bootstrap", "system", str(spec.plist_path)])
+        )
+    return HeadlessPlan(state=state, commands=commands)
+
+
+def headless_removal(spec: ServiceSpec, state: LaunchdState) -> list[str]:
+    """The administrator commands that stop a headless service for good."""
+
+    commands: list[str] = []
+    if state.loaded:
+        commands.append(shlex.join(["sudo", "launchctl", "bootout", _service_target(spec)]))
+    if state.installed:
+        commands.append(shlex.join(["sudo", "rm", str(spec.plist_path)]))
+    return commands
+
+
+def missing_program(spec: ServiceSpec) -> str | None:
+    """The installed plist's program, when that file no longer exists."""
+
+    args = _read_plist(spec.plist_path).get("ProgramArguments")
+    if not isinstance(args, list) or not args or Path(str(args[0])).exists():
+        return None
+    return str(args[0])
+
+
+def _restart_headless(spec: ServiceSpec) -> LaunchdState:
+    """Replace the process without administrator rights: end it, and launchd starts another."""
+
+    before = service_state(spec)
+    if not before.loaded:
+        raise ServiceError(
+            f"{spec.label} is not loaded — `obi {spec.name} start` shows how to install it."
+        )
+    if before.pid is not None:
+        _signal(before.pid, signal.SIGTERM)
+    started = time.monotonic()
+    killed = False
+    while (waited := time.monotonic() - started) < RESTART_WAIT:
+        state = service_state(spec)
+        if state.pid is not None and state.pid != before.pid:
+            return state
+        if state.pid is not None and not killed and waited > KILL_AFTER:
+            _signal(state.pid, signal.SIGKILL)
+            killed = True
+        time.sleep(0.5)
+    raise ServiceError(
+        f"{spec.label} did not come back within {RESTART_WAIT:.0f}s — "
+        f"launchd keeps trying; see `obi {spec.name} logs`."
+    )
+
+
+def _signal(pid: int, signum: signal.Signals) -> None:
+    try:
+        os.kill(pid, signum)
+    except ProcessLookupError:
+        pass  # it ended by itself; launchd is already starting the next one
+    except PermissionError as exc:
+        raise ServiceError(
+            f"process {pid} belongs to another account — run this as the instance's account."
+        ) from exc
+
+
+def port_answers(bind: str, port: int) -> bool:
+    """Whether anything accepts connections on the web server's port."""
+
+    try:
+        with socket.create_connection((_probe_host(bind), port), timeout=2.0):
+            return True
+    except OSError:
+        return False
+
+
+def listens_on(pid: int, port: int) -> bool:
+    """Whether this account's process ``pid`` is the one listening on ``port``."""
+
+    argv = ["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), f"-iTCP:{port}", "-sTCP:LISTEN", "-t"]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True)
+    except OSError:
+        return True  # cannot tell: believe the health check
+    return str(pid) in proc.stdout.split()
 
 
 def detect_stray_listener() -> list[int]:
@@ -433,10 +635,14 @@ class WebLiveness:
         return self.reachable and self.status == 200
 
 
+def _probe_host(bind: str) -> str:
+    return "127.0.0.1" if bind in ("", "0.0.0.0") else bind
+
+
 def probe_web(bind: str, port: int, *, timeout: float = 2.0) -> WebLiveness:
     """``GET /healthz`` over HTTPS to the local server; self-signed cert ⇒ verification disabled."""
 
-    host = "127.0.0.1" if bind in ("", "0.0.0.0") else bind
+    host = _probe_host(bind)
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -664,14 +870,22 @@ class CollectorHealth:
 
 
 def collector_health(
-    state_dir: Path | None = None, *, now: float | None = None
+    state_dir: Path | None = None,
+    *,
+    now: float | None = None,
+    names: tuple[str, ...] | None = None,
 ) -> list[CollectorHealth]:
-    """Read-only freshness of the cron collectors from their log mtimes. Never runs a collector."""
+    """Read-only freshness of the cron collectors from their log mtimes. Never runs a collector.
+
+    ``names`` (``[service] collectors``) limits it to the ones this instance runs; None ⇒ all.
+    """
 
     base = state_dir if state_dir is not None else _state_dir()
     clock = now if now is not None else time.time()
     out: list[CollectorHealth] = []
     for c in COLLECTORS:
+        if names is not None and c.name not in names:
+            continue
         try:
             mtime = (base / c.rel_path).stat().st_mtime
         except OSError:

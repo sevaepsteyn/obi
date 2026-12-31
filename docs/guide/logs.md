@@ -49,10 +49,10 @@ All filters are optional. Results are newest-first and bounded.
 
 ## UniFi controller events
 
-UniFi's cloud-hosted console doesn't ship logs to `syslog-ng`, and its official API key exposes inventory only. `obi unifi logs ingest` instead **pulls** the controller's event log into the `[logs]` store through the reverse-engineered controller API, using a console-**local** admin account (read-only).
+UniFi's cloud-hosted console doesn't ship logs to `syslog-ng`, and its documented API has no event log. `obi unifi logs ingest` instead **pulls** the event log into the `[logs]` store through the controller's own, undocumented API (read-only). It signs in with the `[unifi-network]` API key, or with a console-**local** admin account on a controller that refuses the key.
 
 - Ingested events answer the same `obi logs query` / `logs_query` questions as syslog and are judged by `obi watch` ([watcher.md](./watcher.md)).
-- Client connect/disconnect/roam churn (`CLIENT_DEVICES`) is excluded by default.
+- Client connect/disconnect/roam churn (`CLIENT_DEVICES`) is excluded by default. To keep it too, list every category you want in `categories`; it is most of the volume, and a lasting record of who was where.
 - The local store keeps history long after the controller's short retention ages it out.
 
 UniFi config has three sections: `[unifi]` (coordinates common to the console), `[unifi-network]` (official API-key inventory), and `[unifi-internal]` (the local-admin credentials used here). An existing `[unifi-network]`-only config keeps working unchanged.
@@ -65,6 +65,14 @@ sites    = ["Aspen", "Birch"]   # omit for all sites
 [unifi-internal]
 username = "<local-admin>"      # a Restrict-to-local-access admin (MFA-exempt)
 password = "<password>"
+```
+
+With an API key in `[unifi-network]`, leave the username and password out:
+
+```toml
+[unifi-internal]
+retention_window = "7d"         # how far back the first run reads; 7 days is all the controller keeps
+categories = ["UNIFI_DEVICES", "INTERNET_AND_WAN", "SECURITY", "POWER", "CLIENT_DEVICES"]  # optional
 ```
 
 ```bash

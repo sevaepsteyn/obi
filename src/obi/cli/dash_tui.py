@@ -1,6 +1,8 @@
 """``obi dash tui`` — the DASH web widget, full-screen in a terminal (feature 140).
 
-Pure presentation over the persisted ``board.json``: nothing here collects, judges or writes.
+Pure presentation over the persisted ``board.json``: nothing here collects or judges. With the
+incident service on, open and unseen incidents stand above the board (feature 164), and new ones
+ring the terminal's bell; marking them as seen is the only thing written.
 The view rules are ports of ``web/static/widgets/dash.js`` (same ordering, caps, staleness and
 maintenance grouping), so the two surfaces never disagree about one board. A frame is a list of
 Rich ``Text`` lines built by plain functions; only :func:`run` touches the terminal.
@@ -12,13 +14,15 @@ import os
 import re
 import select
 import signal
+import sqlite3
 import sys
 import termios
 import time
 import tty
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import UTC, tzinfo
 from itertools import zip_longest
 from pathlib import Path
 from types import FrameType
@@ -29,16 +33,22 @@ from rich.live import Live
 from rich.text import Text
 
 from obi.core.dash import STATES, Board, Item, Tile, load_board
+from obi.core.incidents.inbox import Desk, Entry, Inbox
+from obi.core.incidents.render import when
 
 STALE_S = 180  # 3x the cycle cadence — dash.js STALE_MS
 COLLAPSED_ITEMS = 3
 MAINT_NAMES_SHOWN = 4
 MIN_TILE_WIDTH = 44
 TICK_S = 0.5
+INCIDENTS_S = 5  # how often the incidents are read
+INCIDENTS_SHOWN = 4
+BELL = "\a"
 
 NO_BOARD = "no dashboard snapshot yet — run: obi dash run (cron)"
 STALE_BANNER = "board is stale — the dash cron is not writing; check: obi web status / obi dash run"
 KEY_HELP = "arrows · enter/click expand · a all · wheel/pgdn scroll · q quit"
+INCIDENT_HELP = "i incidents · s seen · "
 WHEEL_LINES = 3
 # Button events (1000) in the SGR encoding (1006), which has no 223-column limit.
 MOUSE_ON, MOUSE_OFF = "\x1b[?1000h\x1b[?1006h", "\x1b[?1006l\x1b[?1000l"
@@ -116,6 +126,7 @@ class View:
     selected: int = 0
     expanded: set[str] = field(default_factory=set)
     scroll: int = 0
+    incidents: bool = False  # the full incident list instead of the board
     reveal: bool = False  # bring the selected tile into view on the next frame
     # Where the last frame drew each tile, for clicks: (top, bottom, left, right) in board
     # lines and columns, ends exclusive.
@@ -143,7 +154,13 @@ def handle_key(view: View, key: str, board: Board | None, width: int, page: int)
         "end": 1_000_000,  # clamped by frame()
     }
     moves = {"left": -1, "right": 1, "up": -column_count(width), "down": column_count(width)}
-    if key in scrolls:
+    if key == "i":
+        view.incidents, view.scroll = not view.incidents, 0
+    elif view.incidents and key in ("up", "down"):
+        view.scroll = max(0, view.scroll + (1 if key == "down" else -1))
+    elif view.incidents and key not in scrolls:
+        return True  # the board's own keys: it is not on the screen
+    elif key in scrolls:
         view.scroll = max(0, view.scroll + scrolls[key])
     elif not signals:
         return True
@@ -166,7 +183,9 @@ def handle_key(view: View, key: str, board: Board | None, width: int, page: int)
 def handle_click(view: View, column: int, row: int, board: Board | None, room: int) -> None:
     """A click (0-based screen cell) selects the tile under it and expands or collapses it."""
 
-    if board is None or not 1 <= row <= room:  # the header and footer are not the board
+    if (
+        board is None or view.incidents or not 1 <= row <= room
+    ):  # the header and footer are not the board
         return
     line = row - 1 + view.scroll
     for index, (top, bottom, left, right) in enumerate(view.boxes[: len(board.tiles)]):
@@ -307,11 +326,47 @@ def _tile_box(body: list[Text], tile: Tile, stale: bool, selected: bool, width: 
     return lines
 
 
-def _board_lines(board: Board, view: View, now_us: int, width: int) -> tuple[list[Text], int, int]:
+def _incident_line(entry: Entry, width: int) -> Text:
+    state = "green" if not entry.down else "red" if entry.severity == "outage" else "yellow"
+    line = Text().append(f"{_DOTS[state]} ", _style(state))
+    if entry.new:
+        line.append("NEW ", "bold")
+    text = " · ".join([entry.headline, *entry.details])
+    return line.append(_fit(_clean(text), max(0, width - line.cell_len)))
+
+
+def _incident_strip(inbox: Inbox | None, width: int) -> list[Text]:
+    """Above the board: what is down or not seen yet, unseen first."""
+
+    if inbox is None:
+        return []
+    lines = [Text(t, _style("stale")) for t in _wrap(_clean(inbox.warning or ""), width) if t]
+    listed = sorted((e for e in inbox.entries if e.down or e.new), key=lambda e: not e.new)
+    lines += [_incident_line(entry, width) for entry in listed[:INCIDENTS_SHOWN]]
+    if len(listed) > INCIDENTS_SHOWN:
+        lines.append(Text(f"  +{len(listed) - INCIDENTS_SHOWN} more incidents: press i", _QUIET))
+    return lines
+
+
+def _incident_list(inbox: Inbox | None, tz: tzinfo, width: int) -> list[Text]:
+    if inbox is None:
+        return [Text("no incidents recorded: obi incidents start", "yellow")]
+    lines = [Text(t, _style("stale")) for t in _wrap(_clean(inbox.warning or ""), width) if t]
+    for entry in inbox.entries:
+        lines.append(_incident_line(entry, width))
+        for item in entry.news:
+            text = f"    {when(item.at_us, tz)}  {_clean(item.text)}"
+            lines += [Text(t, "bold" if item.new else _QUIET) for t in _wrap(text, width)]
+    return lines or [Text("no incidents in the last 30 days", "green")]
+
+
+def _board_lines(
+    board: Board, view: View, now_us: int, width: int, above: list[Text]
+) -> tuple[list[Text], int, int]:
     """Every line of the board, plus the selected tile's (first, last + 1) line span."""
 
     stale = is_stale(board, now_us)
-    lines: list[Text] = []
+    lines = list(above)
     if stale:
         lines += [Text(line, _style("stale")) for line in _wrap(STALE_BANNER, width)]
     if board.maintenance is not None:
@@ -349,13 +404,22 @@ def _board_lines(board: Board, view: View, now_us: int, width: int) -> tuple[lis
 
 
 def frame(
-    board: Board | None, view: View, now_us: int, width: int, height: int, *, degraded: bool = False
+    board: Board | None,
+    view: View,
+    now_us: int,
+    width: int,
+    height: int,
+    *,
+    degraded: bool = False,
+    inbox: Inbox | None = None,
+    tz: tzinfo = UTC,
 ) -> list[Text]:
     """One full screen: header, the visible slice of the board, footer. Clamps ``view``."""
 
     header = Text().append("obi dash  ", "bold")
+    above = _incident_strip(inbox, width)
     if board is None:
-        lines, top, bottom = [Text(NO_BOARD, "yellow")], 0, 0
+        lines, top, bottom = [*above, Text(NO_BOARD, "yellow")], 0, 0
     else:
         view.selected = min(view.selected, max(0, len(board.tiles) - 1))
         state = "stale" if is_stale(board, now_us) else board.state
@@ -363,7 +427,9 @@ def frame(
         header.append(f"{_DOTS.get(state, '?')} {badge}", _style(state))
         if degraded:  # its own color: a green board must not vouch for a failing refresh
             header.append(" · refresh failing", _STYLES["yellow"])
-        lines, top, bottom = _board_lines(board, view, now_us, width)
+        lines, top, bottom = _board_lines(board, view, now_us, width, above)
+    if view.incidents:
+        lines, top, bottom = _incident_list(inbox, tz, width), 0, 0
 
     room = max(1, height - 2)
     if view.reveal:
@@ -375,7 +441,7 @@ def frame(
     visible = lines[view.scroll : view.scroll + room]
     visible += [Text("")] * (room - len(visible))
 
-    footer = KEY_HELP
+    footer = KEY_HELP if inbox is None else INCIDENT_HELP + KEY_HELP
     if len(lines) > room:
         footer = f"{view.scroll + 1}-{view.scroll + room}/{len(lines)} · {footer}"
     screen = [header, *visible, Text(footer, _QUIET)][: max(1, height)]
@@ -393,6 +459,23 @@ def _read_board(state_dir: Path) -> Board | None:
         return load_board(state_dir)
     except (ValueError, TypeError, KeyError, AttributeError):  # valid JSON, wrong shape
         return None
+
+
+def _read_inbox(desk: Desk, now_us: int) -> Inbox | None:
+    try:
+        return desk.read(now_us)
+    except sqlite3.Error as exc:
+        return Inbox(warning=f"The incidents cannot be read: {exc}")
+
+
+def _mark_seen(desk: Desk, inbox: Inbox, now_us: int) -> Inbox | None:
+    """Mark what is on the screen; news that arrived since stays new."""
+
+    try:
+        desk.mark({e.id: e.last for e in inbox.entries if e.new}, now_us)
+    except sqlite3.Error as exc:
+        return replace(inbox, warning=f"Not marked as seen: {exc}")
+    return _read_inbox(desk, now_us)
 
 
 @contextmanager
@@ -432,7 +515,13 @@ def _key_input(fd: int) -> Iterator[None]:
             signal.signal(sig, handler)
 
 
-def run(state_dir: Path, console: Console, *, clock: Callable[[], float] = time.time) -> None:
+def run(
+    state_dir: Path,
+    console: Console,
+    *,
+    clock: Callable[[], float] = time.time,
+    desk: Desk | None = None,
+) -> None:
     """Show the board until the operator quits. Needs a real terminal on stdin and stdout."""
 
     fd = sys.stdin.fileno()
@@ -440,6 +529,9 @@ def run(state_dir: Path, console: Console, *, clock: Callable[[], float] = time.
     board: Board | None = None
     pending = ""
     shown: list[Text] | None = None
+    inbox: Inbox | None = None
+    read_at: float | None = None
+    known: int | None = None  # the newest news already on the screen
     with (
         _key_input(fd),
         Live(console=console, screen=True, auto_refresh=False) as live,
@@ -449,9 +541,26 @@ def run(state_dir: Path, console: Console, *, clock: Callable[[], float] = time.
             while True:
                 latest = _read_board(state_dir)
                 board = latest or board  # keep the last good board through a failed read
+                now = clock()
+                if desk is not None and (read_at is None or not 0 <= now - read_at < INCIDENTS_S):
+                    inbox, read_at = _read_inbox(desk, int(now * 1e6)), now
+                    if inbox is not None:
+                        if known is not None and inbox.arrived(known):
+                            console.file.write(BELL)
+                            console.file.flush()
+                        known = max(known or 0, inbox.newest)
+                    elif known is None:
+                        known = 0  # nothing recorded yet, so whatever comes first is news
                 width, height = console.size
                 lines = frame(
-                    board, view, int(clock() * 1_000_000), width, height, degraded=latest is None
+                    board,
+                    view,
+                    int(now * 1_000_000),
+                    width,
+                    height,
+                    degraded=latest is None,
+                    inbox=inbox,
+                    tz=desk.tz if desk is not None else UTC,
                 )
                 if lines != shown or [t.spans for t in lines] != [t.spans for t in shown or []]:
                     live.update(Group(*lines), refresh=True)
@@ -467,6 +576,8 @@ def run(state_dir: Path, console: Console, *, clock: Callable[[], float] = time.
                     if key.startswith("click:"):
                         column, row = key.split(":")[1:]
                         handle_click(view, int(column), int(row), board, max(1, height - 2))
+                    elif key == "s" and desk is not None and inbox is not None:
+                        inbox = _mark_seen(desk, inbox, int(clock() * 1e6))
                     elif not handle_key(view, key, board, width, max(1, height - 3)):
                         return
         except KeyboardInterrupt:

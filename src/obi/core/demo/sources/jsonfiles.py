@@ -43,6 +43,8 @@ def _ident_maintenance(ctx: SourceContext, obj: Any) -> Any:
 
 def _rewrite_file(ctx: SourceContext, src: Path, dest: Path) -> None:
     data: Any = json.loads(src.read_text(encoding="utf-8"))
+    if src.name == "unifi.json" and isinstance(data.get("data"), dict):
+        data["data"].pop("wifi", None)  # 167: network names, ports, MACs; the board does without
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(
         json.dumps(ctx.rewriter.json(_ident_maintenance(ctx, data)), indent=1, ensure_ascii=False)

@@ -24,6 +24,7 @@ const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function createReplayTransport(recordings, { sleep = realSleep } = {}) {
   let cued = null; // the scripted turn the NEXT matching submit plays
+  let halt = () => {}; // ends the turn now playing, without its answer (170)
 
   async function postText(_conversationId, question, onEvent) {
     const turn = cued;
@@ -32,9 +33,16 @@ export function createReplayTransport(recordings, { sleep = realSleep } = {}) {
       await onEvent({ event: 'error', reason: 'demo', message: DEMO_MESSAGE });
       return;
     }
+    let halted = false;
+    const stopped = new Promise((resolve) => {
+      halt = () => { halted = true; resolve(); };
+    });
     await onEvent({ event: 'transcript', text: turn.question, typed: true });
     for (const step of turn.steps || []) {
-      await sleep(Math.min(Math.max(step.after_ms || 0, 0), PROGRESS_CAP_MS));
+      await Promise.race([
+        sleep(Math.min(Math.max(step.after_ms || 0, 0), PROGRESS_CAP_MS)), stopped,
+      ]);
+      if (halted) return;
       await onEvent({ event: 'progress', tool: step.tool });
     }
     await onEvent({
@@ -43,32 +51,40 @@ export function createReplayTransport(recordings, { sleep = realSleep } = {}) {
   }
 
   // The player: plays recording i's turns in order through `submit` (the window's
-  // control.submitText). onChange(index) fires as each recording starts. A newer play() cancels
-  // an older one between turns.
+  // control.submitText). onChange(index) fires as each recording starts. A newer play() ends an
+  // older one at once: the control takes one question at a time, so it waits for the old turn to
+  // let go before it clears the window and asks its own.
   function player({ submit, reset = () => {}, onChange = () => {} }) {
     let index = 0;
     let generation = 0;
+    let active = null; // the submit now in progress
 
     async function play(i = index) {
       if (!recordings.length) return;
       index = ((i % recordings.length) + recordings.length) % recordings.length;
       const mine = ++generation;
-      reset();
       onChange(index);
+      halt();
+      if (active) await active;
+      if (mine !== generation) return;
+      reset();
       for (const turn of recordings[index].turns || []) {
         if (mine !== generation) return;
         cued = turn;
-        await submit(turn.question.trim());
+        active = submit(turn.question.trim());
+        await active;
+        active = null;
         await sleep(revealMs(turn.answer) + TURN_GAP_MS);
       }
     }
 
     return {
       play,
-      stop: () => { generation += 1; cued = null; },
+      stop: () => { generation += 1; cued = null; halt(); },
       replay: () => play(index),
       next: () => play(index + 1),
       get index() { return index; },
+      get current() { return recordings[index]; },
       get count() { return recordings.length; },
     };
   }
@@ -120,7 +136,8 @@ export function mountPreviewStrip(container, controller) {
   strip.append(label, button('replay', () => controller.replay()), next);
   container.prepend(strip);
   const update = (i) => {
-    label.textContent = `▶ recorded preview · ${i + 1} of ${controller.count}`;
+    const kind = controller.current?.invented ? 'invented example' : 'recorded preview';
+    label.textContent = `▶ ${kind} · ${i + 1} of ${controller.count}`;
   };
   update(controller.index);
   return { update, el: strip };

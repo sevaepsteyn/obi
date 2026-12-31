@@ -16,6 +16,7 @@ dependencies = [
     "slack-sdk>=3.42.0",
     "pysnmp>=7.1.27",
     "paramiko>=3.4",
+    "cryptography>=42",
     "mcp>=2.1.1",
 ]
 

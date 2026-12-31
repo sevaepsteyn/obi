@@ -12,6 +12,8 @@ import base64
 import io
 import json
 import re
+import shutil
+import subprocess
 import threading
 import wave
 from collections.abc import Iterator
@@ -503,7 +505,7 @@ def test_voice_json_reports_enabled_with_the_cap(voiced: tuple[str, Path]) -> No
     response = _get(base, "/voice.json")
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("application/json")
-    assert response.json() == {"enabled": True, "max_seconds": 90}
+    assert response.json() == {"enabled": True, "chat": True, "max_seconds": 90}
     assert _get(base, "/voice.json?x=1").json()["enabled"] is True  # query strings ignored
 
 
@@ -512,6 +514,38 @@ def test_voice_json_reports_disabled_on_the_static_server(voiceless: tuple[str, 
     response = _get(base, "/voice.json")
     assert response.status_code == 200
     assert response.json()["enabled"] is False
+    assert response.json()["chat"] is False
+
+
+def _text_only_app(tmp_path: Path) -> VoiceWebApp:
+    app = _make_app(tmp_path)
+    app.transcriber = None
+    return app
+
+
+def test_text_only_server_answers_typed_turns(tmp_path: Path) -> None:
+    """161: no speech on the server costs the mic, never typed chat."""
+
+    for base, _tmp in _serve(tmp_path, voice_app=_text_only_app(tmp_path)):
+        probe = _get(base, "/voice.json").json()
+        assert probe == {"enabled": False, "chat": True, "max_seconds": 90}
+        events = events_of(post_text(base, "is the link up?"))
+        assert events[-1]["event"] == "answer"
+        assert events[-1]["text"] == "Yes — the link is up."
+        assert "audio_wav_b64" not in events[-1]
+
+
+def test_text_only_server_refuses_a_spoken_turn_with_a_reason(tmp_path: Path) -> None:
+    for base, _tmp in _serve(tmp_path, voice_app=_text_only_app(tmp_path)):
+        response = post_turn(base)
+        assert response.status_code == 503
+        assert "type your question" in response.json()["error"]
+
+
+def test_text_only_engine_refuses_audio_directly(tmp_path: Path) -> None:
+    events: list[dict[str, Any]] = []
+    _text_only_app(tmp_path).turn(CID, np.zeros(16000, dtype=np.float32), events.append)
+    assert [e["reason"] for e in events] == ["voice_off"]
 
 
 # --- voice-off = the untouched static server (032 contract §2/§4) ----------------------------
@@ -602,20 +636,36 @@ def test_talk_affordance_is_a_mic_icon_on_both_surfaces() -> None:
     assert "◉ talk" not in VIEWER3D_SOURCE
 
 
-def test_talk_widget_is_clearly_inactive_when_voice_is_off() -> None:
-    """Server voice off ⇒ the turn engine is absent entirely (/api/turn 404s): the widget
-    renders an explicit unavailable state naming the fix — never broken, never a mystery
-    (US3 AS-3 lineage; 037 FR-019)."""
-
-    gate = re.search(
-        r"if\s*\(!\s*voiceStatus\.enabled\s*\)\s*\{(.*?)\n  \}", TALK_SOURCE, re.S
+def _mount_talk(voice_json: str) -> dict[str, Any]:
+    harness = Path(__file__).parent.parent / "web_harness" / "talk_mount.mjs"
+    talk = STATIC_DIR / "widgets" / "talk.js"
+    proc = subprocess.run(
+        ["node", str(harness), str(talk), voice_json],
+        capture_output=True, text=True, timeout=30, check=True,
     )
-    assert gate, "expected an explicit voice-off branch"
-    off_branch = gate.group(1)
-    assert "off" in off_branch and "return" in off_branch
-    # 048: voice is on by default now; the hint names the command + the opt-out that disables it.
-    assert "obi web serve" in off_branch
-    assert "[web] voice = false" in off_branch
+    result: dict[str, Any] = json.loads(proc.stdout.strip().splitlines()[-1])
+    return result
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+@pytest.mark.parametrize(
+    ("voice_json", "typing", "mic"),
+    [
+        ('{"enabled": true, "chat": true}', True, True),
+        ('{"enabled": false, "chat": true}', True, False),  # 161: voice off, typing on
+        ('{"enabled": false, "chat": false}', False, False),
+        ('{"enabled": false}', False, False),  # a pre-161 server: no engine at all
+        ("http-401", True, False),  # a failed probe must not claim chat is off
+    ],
+)
+def test_talk_widget_gates_typing_on_chat_and_the_mic_on_voice(
+    voice_json: str, typing: bool, mic: bool
+) -> None:
+    out = _mount_talk(voice_json)
+    assert out["typing"] is typing
+    assert out["mic"] is mic
+    assert out["posted"] == (["is mars up?"] if typing else [])
+    assert bool(out["unavailable"]) is not typing
 
 
 def test_typed_mode_submits_through_the_same_turn_machinery() -> None:
@@ -679,6 +729,10 @@ def test_static_bundle_uses_only_allowlisted_routes() -> None:
         # the local-data API routes (038/040/041) — read-only, explicitly dispatched
         "/api/logs.json",
         "/api/watch.json",
+        "/api/incidents.json",
+        "/api/push.json",
+        "/api/push",  # 166: signs this browser up for push notifications, or off
+        "/api/incidents-seen",  # 164: moves the inbox's own read marks, nothing else
         "/api/inventory.json",
         "/api/metrics.json",
         "/api/configs.json",

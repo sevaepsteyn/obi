@@ -80,6 +80,28 @@ states.splice(0);
 await player.replay();
 const afterReplay = player.index;
 
+// 3b. next, twice, while a turn is still working: its answer never arrives, the last one plays
+const stuck = replay.createReplayTransport(recordings, {
+  sleep: (ms) => (ms === 300 ? new Promise(() => {}) : Promise.resolve()),
+});
+const midStates = [];
+const midControl = createTalkControl({
+  maxSeconds: 30,
+  onState: (state, detail) => midStates.push([state, detail.transcript ?? detail.note ??
+                                             detail.text ?? detail.message ?? null]),
+  postText: stuck.postText,
+});
+const midPlayer = stuck.player({
+  submit: (q) => midControl.submitText(q), reset: () => midStates.push(['reset', null]),
+});
+midPlayer.play(0);
+await new Promise((r) => setTimeout(r, 20));
+const midBefore = midStates.length;
+midPlayer.next(); // → recording 2
+midPlayer.next(); // → wraps to recording 1, which would hang again
+await midPlayer.next(); // → recording 2, the one that must play
+const midTurn = midStates.slice(midBefore);
+
 // 4. the report HTML the speaking state carries, through the real renderer
 const reportHtml = renderReport(report);
 
@@ -97,7 +119,7 @@ await replay.typeOut(el, { sleep: async (ms) => {
 } });
 
 console.log(JSON.stringify({
-  firstPlay, firstSlept, visitor, changes, afterNext, afterWrap, afterReplay, reportHtml,
+  midTurn, midIndex: midPlayer.index, firstPlay, firstSlept, visitor, changes, afterNext, afterWrap, afterReplay, reportHtml,
   frames, revealTotal: revealSleeps.reduce((a, b) => a + b, 0),
   revealed: texts.map((t) => t.textContent).join(''),
   fetches, demoMessage: replay.DEMO_MESSAGE,

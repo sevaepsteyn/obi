@@ -64,6 +64,8 @@ A board older than 3 minutes renders stale everywhere.
 
 In the web widget and `obi dash tui`, a collapsed tile lists its first three problems and names what is in maintenance. A tile of three items or fewer, all healthy and none in maintenance, lists its items instead, so the ping and uplink numbers are always in view.
 
+With [`[incidents]`](./incidents.md) on, `obi dash tui` shows open and unseen incidents above the board and rings the terminal's bell when a new one arrives.
+
 Keys and mouse in `obi dash tui`:
 
 | Input | Action |
@@ -74,6 +76,8 @@ Keys and mouse in `obi dash tui`:
 | PgUp/PgDn, `K`/`J`, Home/End | scroll by page, by line, to either end |
 | click | select a tile and expand or collapse it |
 | mouse wheel | scroll |
+| `i` | show the incident list, or go back to the board |
+| `s` | mark the incidents as seen |
 | `q` or Ctrl-C | quit |
 
 While it's open, the terminal sends mouse clicks to obi. To select text, hold Option in iTerm2, Fn in Terminal.app, or Shift in most other terminals while dragging.

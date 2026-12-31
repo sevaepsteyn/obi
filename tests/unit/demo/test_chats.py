@@ -138,6 +138,11 @@ def test_approve_pin_stale_revoke(cur: Curation, monkeypatch: pytest.MonkeyPatch
         return rec
 
     monkeypatch.setattr(chats_mod, "to_recording", drifted)
+    kept = next(x for x in listings(cur, since=FOREVER) if x.rec_id == clean.rec_id)
+    assert (kept.status, kept.recording) == ("approved", clean.recording)  # the saved copy (169)
+    approvals = load_approvals()
+    del approvals[clean.candidate.session_id]["recording"]  # approved before copies were kept
+    chats_mod.save_approvals(approvals)
     assert next(x for x in listings(cur, since=FOREVER) if x.rec_id == clean.rec_id).status == (
         "stale"
     )

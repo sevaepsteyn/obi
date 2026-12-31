@@ -22,12 +22,35 @@ obi web logs --follow    # tail ~/.local/state/obi/web-serve.log
 - **Primary checkout only.** `start` refuses a daemon whose `obi` lives in a feature worktree (`~/src/obi-worktrees/…`). Override with `--exec`.
 - **Cutover.** If a listener is already running from a hand-typed `nohup obi slack`, stop it first (`obi slack start` warns you) so two listeners don't run.
 
+## Headless: services that run with nobody logged in
+
+The form above belongs to a login session, so it stops when that account is not logged in at the screen. For an account nobody logs in to, such as a [second instance](../setup/second-instance.md), set:
+
+```toml
+[service]
+headless = true
+instance = "second"   # goes into every service name; default: the account name
+```
+
+The same commands then manage a system launchd job, `/Library/LaunchDaemons/com.obi.<instance>.<name>.plist`, that starts at boot and runs as the instance's account.
+
+- **`start`** needs an administrator once. obi itself never runs as root: it writes the definition into `~/.local/state/obi/service/` and prints the `sudo` commands that install it (exit code 1 while something is left to do). Run `start` again afterwards to confirm. It prints commands again only if the definition has changed. If a login-session copy of the service exists, the commands remove it first, so two never run together.
+- **`restart`**, **`status`** and **`logs`** need no administrator. `restart` ends the service's process and waits for launchd to start the next one, which can take 10 seconds.
+- **`stop`** changes nothing and prints the commands that remove the service, because launchd would start it again.
+- `status` also says when another program holds the web port, and when the installed `obi` no longer exists.
+- The definition is readable by every account on the Mac, so `start` refuses an `environment` entry whose name looks like a secret. Put the value in its own config section.
+- On a Mac with FileVault, nothing starts after a power cut until someone unlocks the disk.
+
 ## Config
 
 ```toml
 # [service]
 # run_at_login = true   # default RunAtLoad for `start` (--login/--no-login override)
 # environment = { }     # extra env for the daemons (only if a secret lives in env)
+# headless = false      # true: system launchd jobs that need no login
+# instance = "second"   # part of each service name; default none (headless: the account name)
+# collectors = ["dash", "configs"]   # the cron collectors this instance runs (default: all);
+#                                    # status and the dashboard ignore the others
 ```
 
 ## Limits
@@ -35,4 +58,4 @@ obi web logs --follow    # tail ~/.local/state/obi/web-serve.log
 - Log rotation is not handled; the daemon logs are tiny.
 - Cron jobs stay on cron. This only supervises the two persistent daemons and *reads* the collectors' freshness.
 
-See also: [chat.md](./chat.md) (Slack listener), [web.md](./web.md) (web server).
+See also: [chat.md](./chat.md) (Slack listener), [web.md](./web.md) (web server), [second-instance.md](../setup/second-instance.md) (another network on the same Mac).

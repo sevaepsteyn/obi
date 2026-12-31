@@ -33,6 +33,14 @@ If you run obi from its checkout, put `uv run` in front: `uv run obi dash tui`.
 
 ![obi health status: two breaching devices at the top of the fleet table](../images/cli-health.png)
 
+## How is the wifi?
+
+`obi unifi detail` shows every access point and switch right now: traffic, clients, how busy each channel is, and what is on each switch port. Add part of a name for one device. Guide: [vendors.md](./vendors.md#unifi).
+
+![obi unifi detail: a switch with its ports, then its access points](../images/cli-unifi-detail.png)
+
+`obi unifi query` answers narrower questions, such as who is connected, who failed to join, and what changed: `obi unifi query connection_problems`.
+
 ## What happened?
 
 `obi logs query` searches device syslog, UniFi events and UISP events together. Filter by host, severity, text, source and time. Guide: [logs.md](./logs.md).

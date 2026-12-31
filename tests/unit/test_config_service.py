@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from obi.core.config import ServiceSettings, _parse_service, load_config
+import pytest
+
+from obi.core.config import ConfigError, ServiceSettings, _parse_service, load_config
 
 
 def _write(tmp_path: Path, body: str) -> Path:
@@ -48,3 +50,33 @@ def test_load_config_wires_service_section(tmp_path: Path) -> None:
     )
     assert config.service.run_at_login is False
     assert config.service.environment == {"ANTHROPIC_API_KEY": "x"}
+
+
+# --- feature 159: headless form, instance name, collectors ------------------------------------
+
+
+def test_headless_settings_are_read() -> None:
+    settings = _parse_service(
+        {"headless": True, "instance": "valley-2", "collectors": ["dash", "configs"]}
+    )
+    assert settings.headless is True
+    assert settings.instance == "valley-2"
+    assert settings.collectors == ("dash", "configs")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"instance": ""},
+        {"instance": "a.b"},
+        {"instance": "a/b"},
+        {"instance": "a b"},
+        {"instance": 7},
+        {"headless": "yes"},
+        {"collectors": ["dahs"]},
+        {"collectors": "dash"},
+    ],
+)
+def test_bad_headless_settings_are_refused(bad: dict[str, object]) -> None:
+    with pytest.raises(ConfigError, match=r"\[service\]"):
+        _parse_service(bad)

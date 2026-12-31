@@ -45,15 +45,21 @@ export function newConversationId() {
 }
 
 export async function fetchVoiceStatus() {
-  // The capability probe: {enabled, max_seconds}. Any failure reads as voice-off — the
-  // viewer must keep working against a pre-032 server too (spec FR-015).
+  // The capability probe: {enabled, chat, max_seconds}. enabled = speech; chat = typed questions
+  // (161: a server without the speech stack still chats). Any failure reads as voice-off — the
+  // viewer must keep working against a pre-032 server too (spec FR-015) — but leaves typing on:
+  // a failed probe says nothing about chat, and a typed turn reports its own error.
   try {
     const response = await fetch("/voice.json", { cache: "no-store" });
-    if (!response.ok) return { enabled: false, maxSeconds: 90 };
+    if (!response.ok) return { enabled: false, chat: true, maxSeconds: 90 };
     const status = await response.json();
-    return { enabled: !!status.enabled, maxSeconds: status.max_seconds || 90 };
+    return {
+      enabled: !!status.enabled,
+      chat: !!(status.chat ?? status.enabled), // a pre-161 server has no chat key
+      maxSeconds: status.max_seconds || 90,
+    };
   } catch (err) {
-    return { enabled: false, maxSeconds: 90 };
+    return { enabled: false, chat: true, maxSeconds: 90 };
   }
 }
 
@@ -250,8 +256,8 @@ async function streamTurn(form, onEvent) {
     } catch (err) {
       /* non-JSON error body */
     }
-    // 404 here = a server without voice mounted (the probe said otherwise, or it restarted).
-    if (response.status === 404) message = "voice is not enabled on the server";
+    // 404 here = a server without the turn engine (the probe said otherwise, or it restarted).
+    if (response.status === 404) message = "chat is not available on the server";
     onEvent({ event: "error", reason: "turn_failed", message });
     return;
   }

@@ -25,6 +25,10 @@ uv run obi demo gate ~/obi-demo/dataset                       # re-check any tim
 
 It needs a private `~/.config/obi/demo-denylist.txt` (chmod 600). The `[demo]` profile, exit codes and internals are in [demo-dataset.md](../development/demo-dataset.md).
 
+## The wifi is invented
+
+Wifi detail is about people: who was connected, and where. None of it goes into the dataset. The demo's `UNIFI` board and two example chats come from a made-up controller instead (`src/obi/core/demo/invented_wifi.py`), added by `obi demo export`, and the chat preview labels them "invented example". The leak gate checks them like everything else, and the names must not be on your private list either.
+
 ## Static public demo
 
 The real workspace running with no server, plus a replay of operator-approved past chats. It can be hosted on GitHub Pages or any static host.

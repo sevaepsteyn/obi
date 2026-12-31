@@ -114,10 +114,13 @@ if TYPE_CHECKING:
     from datetime import tzinfo
 
     from obi.core.brc import BrcSource
+    from obi.core.config import UnifiNetworkSettings
     from obi.core.drivers.mikrotik import LiveReadResult, MikrotikDriver, MikrotikSession
     from obi.core.drivers.siklu import SikluDriver
     from obi.core.drivers.uisp import UispController
+    from obi.core.drivers.unifi_detail import DetailReport, UnifiDetailReader
     from obi.core.drivers.unifi_internal import UnifiInternalClient
+    from obi.core.drivers.unifi_query import QueryReport
     from obi.core.gnis import GnisSource
     from obi.core.models import OspfTopology
     from obi.core.ospf import RouterEnrichment
@@ -326,6 +329,65 @@ def unifi_status(
         name_filter=name_filter,
         detail=report.detail,
     )
+
+
+def unifi_detail(
+    reader: UnifiDetailReader,
+    *,
+    audit: AuditTrail,
+    console: str,
+    name_filter: str | None = None,
+    timeout: float = 15.0,
+    reason: str = DEFAULT_REASON,
+) -> DetailReport:
+    """Live traffic, client counts and ports from the UniFi controller; ONE audit entry (167)."""
+
+    report = reader.read(name_filter=name_filter, timeout=timeout)
+    audit.record(
+        AuditRecord(
+            timestamp=_utcnow(),
+            action="unifi_detail",
+            target=f"unifi-network:{console}",
+            reason=reason,
+            outcome=_SOURCE_OUTCOME_TO_AUDIT[report.outcome],
+            params={"matched": len(report.devices), "filtered": name_filter is not None},
+            detail=report.detail,
+        )
+    )
+    return report
+
+
+def unifi_query(
+    settings: UnifiNetworkSettings,
+    kind: str,
+    *,
+    audit: AuditTrail,
+    tz: tzinfo,
+    contains: str = "",
+    hours: float = 24.0,
+    hours_ago: float = 0.0,
+    limit: int = 50,
+    reason: str = DEFAULT_REASON,
+) -> QueryReport:
+    """Clients, history, events and the air, from the UniFi controller; ONE audit entry (167)."""
+
+    from obi.core.drivers.unifi_query import query
+
+    report = query(
+        settings, kind, tz=tz, contains=contains, hours=hours, hours_ago=hours_ago, limit=limit
+    )
+    audit.record(
+        AuditRecord(
+            timestamp=_utcnow(),
+            action="unifi_query",
+            target=f"unifi-network:{settings.base_url}",
+            reason=reason,
+            outcome=_SOURCE_OUTCOME_TO_AUDIT[report.outcome],
+            params={"kind": kind, "matched": report.matched, "filtered": bool(contains)},
+            detail=report.detail,
+        )
+    )
+    return report
 
 
 def netbox_inventory(
@@ -859,7 +921,7 @@ def _known_secrets(config: Config) -> tuple[str, ...]:
             if key is not None:
                 secrets.append(key.reveal())
     if config.routeros is not None:
-        secrets.append(config.routeros.password.reveal())
+        secrets.extend(secret.reveal() for secret in config.routeros.passwords)
     if config.configs is not None:
         secrets.append(config.configs.password.reveal())
     seen: set[str] = set()

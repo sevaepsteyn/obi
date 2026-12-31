@@ -119,7 +119,7 @@ export function createBoard(host, ctx, spec) {
       );
     }
     feed.replace(rows);
-    if (!rows.length) feed.showState('empty', 'nothing matches');
+    if (!rows.length) feed.showState('empty', spec.none ?? 'nothing matches');
     countsText = spec.counts ? spec.counts(cachedPayload) : null;
     ageIso = spec.age ? spec.age(cachedPayload) : ageIso;
     updateBadge();
@@ -213,6 +213,7 @@ export function createBoard(host, ctx, spec) {
   }
 
   return {
+    refresh: () => poller.poke(),
     unmount() {
       poller.stop();
       clearInterval(ageTimer);

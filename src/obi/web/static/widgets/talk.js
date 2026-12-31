@@ -16,8 +16,9 @@
 //     is text only.
 //
 // Degraded states, deliberately distinct (spec FR-021):
-//   server voice OFF  -> the whole turn engine is absent (POST /api/turn 404s): explicit
-//                        unavailable box naming the fix; mic AND typing disabled.
+//   server chat OFF   -> no turn engine at all (POST /api/turn 404s): explicit unavailable box
+//                        naming the fix; mic AND typing disabled.
+//   server voice OFF  -> typing works fully; the mic is off and its tooltip names the fix (161).
 //   no mic client-side -> typing works fully; the mic explains itself when used.
 
 import {
@@ -170,7 +171,7 @@ export function renderReport(report) {
     (Number(usage.input_tokens) || 0) +
     (Number(usage.cache_creation_input_tokens) || 0) +
     (Number(usage.cache_read_input_tokens) || 0);
-  const usagePart =
+  const usagePart = report.note ?? // an invented example (169) used no tokens
     `${formatTokens(totalIn)} in / ${formatTokens(usage.output_tokens)} out` +
     ` · ${formatCost(report.cost_usd)}`;
   const tools = Array.isArray(report.tools) ? report.tools : [];
@@ -329,20 +330,30 @@ export async function mount(host, ctx) {
   }
 
   const voiceStatus = await fetchVoiceStatus();
-  if (!voiceStatus.enabled) {
+  if (!voiceStatus.chat) {
     const box = document.createElement('div');
     box.className = 'talk-unavailable';
     box.textContent =
-      'voice is off on the server — it mounts by default with `obi web serve`; a missing ' +
-      'STT/TTS dependency or `[web] voice = false` disables it';
+      'chat is off on the server — it needs a `[chat]` API key and a device inventory; ' +
+      'the `obi web serve` log says which is missing';
     log.appendChild(box);
-    if (seed) renderChip(); // still show what would have been attached (edge case: voice-off seed)
+    if (seed) renderChip(); // still show what would have been attached (edge case: chat-off seed)
+    micButton.disabled = true;
     micButton.classList.add('off');
-    micButton.title = 'voice is off on the server';
+    micButton.title = 'chat is off on the server';
     askInput.disabled = true;
-    askInput.placeholder = 'voice unavailable on the server';
+    askInput.placeholder = 'chat unavailable on the server';
     sendButton.disabled = true;
     return { unmount() {} };
+  }
+  if (!voiceStatus.enabled) {
+    // 161: no speech on the server costs the mic only; typing works as usual.
+    micButton.disabled = true;
+    micButton.classList.add('off');
+    micButton.title =
+      'voice is off on the server — install the voice extra (`uv sync --extra voice`) and ' +
+      'check `[web] voice` is not false';
+    askInput.placeholder = 'type a question (voice is off on the server)';
   }
 
   let echoedQuestion = false; // the operator line for this turn is already in the log
@@ -404,7 +415,10 @@ export async function mount(host, ctx) {
             while (log.children.length > MAX_ENTRIES) log.firstChild.remove();
             log.scrollTop = log.scrollHeight;
           };
-          if (demo) demo.typeOut(answerEl).then(addReport); // 136: the recorded answer types out
+          if (demo) {
+            // 136: the recorded answer types out. 170: "next" may have cleared it meanwhile.
+            demo.typeOut(answerEl).then(() => { if (answerEl.isConnected) addReport(); });
+          }
           else addReport();
           turns += 1;
           break;

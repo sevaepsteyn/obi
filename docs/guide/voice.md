@@ -38,7 +38,7 @@ uv run obi web serve   # voice + PING/TRACE on by default; set [web] voice = fal
 - Hold the header mic button, speak, release; obi shows what it heard and speaks the answer. Or **type** in the header text box and press Enter — typed questions join the same conversation and need no mic.
 - Context is per page; reloading (or ~30 idle minutes) starts fresh.
 - Once per device: accept the self-signed-certificate warning (browsers grant the mic only to trusted HTTPS), then allow mic access on the first hold.
-- With voice off on the server, the mic is grayed out and says how to enable it.
+- With voice off on the server, the mic is grayed out and says how to enable it; typed questions still work.
 
 **3D / headset viewer**
 

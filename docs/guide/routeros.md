@@ -36,6 +36,12 @@ username = "obi-readonly"
 password = "your-readonly-password"   # plaintext — protect the file
 use_tls  = true                       # false = plain API port 8728
 
+# Optional: a different login for some address ranges.
+# [[routeros.credentials]]
+# ranges   = ["10.0.64.0/18"]
+# password = "the-other-password"
+# use_tls  = false
+
 # Optional:
 # [connection]
 # timeout = 4        # per-device probe/query timeout (s)
@@ -49,6 +55,26 @@ use_tls  = true                       # false = plain API port 8728
 
 - **Boundary.** The crawl follows neighbors only to addresses inside the configured scope. Seeds alone bound it to exactly those seeds; to map a network, set the `ranges` that bound it. This containment is intentional.
 - **Credentials.** The password is plaintext, so `chmod 600 ~/.config/obi/config.toml`. Use a least-privilege, read-only RouterOS user — that is the real blast-radius control.
+
+### Different logins for different ranges
+
+When part of the network uses another login, add a `[[routeros.credentials]]` entry for it. Repeat the block for more logins.
+
+```toml
+[[routeros.credentials]]
+ranges   = ["10.0.64.0/18"]           # addresses or CIDRs
+username = "obi-readonly"             # optional
+password = "the-other-password"       # optional
+use_tls  = false                      # optional
+# api_port = 8728                     # optional
+```
+
+- Anything an entry leaves out comes from `[routeros]`. An entry that changes `use_tls` without `api_port` uses the standard port for that transport.
+- When several ranges contain an address, the most specific one wins. An entry with only `ranges` gives those addresses the `[routeros]` login again.
+- Devices addressed by hostname always use the `[routeros]` login.
+- obi tries one login per device. It does not try the others when a login is refused.
+- An entry does not widen the crawl. Add its ranges to `[discovery] ranges` as well.
+- `[configs]` uses the same logins over SSH, unless it has its own `username` and `password`.
 
 For a device-side baseline, see the [RouterOS gateway template](../network/routeros-gateway-template.md).
 

@@ -45,6 +45,10 @@ _CONVERSATION_ID = re.compile(r"^[A-Za-z0-9-]{8,64}$")
 _CONTEXT_HEADER = "[operator's screen context — attached from the web workspace]"
 
 
+#: 161: what a spoken turn gets from a server that has chat but no speech stack.
+VOICE_OFF_MESSAGE = "voice is off on the server — type your question instead"
+
+
 def _compose_prompt(question: str, context: str | None) -> str:
     """Fold an optional context block under the question (R6). Empty/whitespace ⇒ absent."""
 
@@ -148,11 +152,14 @@ class VoiceWebApp:
     ``render`` is pre-bound to the configured obi voice. The single ``stt_lock`` serializes
     transcription — one MLX model instance on one GPU (research R6); LLM phases of different
     conversations may overlap freely.
+
+    ``transcriber`` is ``None`` on a text-only server (161): typed turns work exactly the same,
+    spoken ones are refused.
     """
 
     runtime: ChatRuntime
     settings: VoiceSettings
-    transcriber: Transcriber
+    transcriber: Transcriber | None
     render: Callable[[str], bytes]
     store: ConversationStore
     stt_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -176,6 +183,10 @@ class VoiceWebApp:
         spoken turn is answered with rendered speech (``speak=True``).
         """
 
+        transcriber = self.transcriber
+        if transcriber is None:
+            emit({"event": "error", "reason": "voice_off", "message": VOICE_OFF_MESSAGE})
+            return
         try:
             conversation, created = self.store.begin_turn(conversation_id)
         except BusyError as exc:
@@ -183,7 +194,7 @@ class VoiceWebApp:
             return
         try:
             with self.stt_lock:
-                result = self.transcriber.transcribe(audio)
+                result = transcriber.transcribe(audio)
             del audio  # the capture ends here — nothing beyond this line sees it (FR-004)
             if result.gate != "ok" or not result.text:
                 emit(

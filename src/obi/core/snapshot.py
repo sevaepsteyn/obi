@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from obi.core.drivers.base import DocumentationSource, InventorySource, VendorDriver
     from obi.core.drivers.siklu import SikluDriver
     from obi.core.drivers.uisp import UispController
+    from obi.core.drivers.unifi_detail import UnifiDetailReader
     from obi.core.inventory import Inventory
 
 # The camp-2 catalog. server.py's /snapshots/ allowlist is parity-tested against this.
@@ -159,8 +160,12 @@ def build_unifi(
     name_filter: str | None,
     timeout: float,
     reason: str,
+    wifi: UnifiDetailReader | None = None,
 ) -> dict[str, Any]:
-    from obi.core.engine import unifi_status
+    """``wifi`` adds traffic, clients and ports (167); without it, or when it fails, the board
+    shows health alone."""
+
+    from obi.core.engine import unifi_detail, unifi_status
     from obi.core.models import SourceOutcome
     from obi.core.serialize import unifi_report_to_dict
 
@@ -177,7 +182,19 @@ def build_unifi(
     if report.outcome is not SourceOutcome.REACHABLE:
         detail = f" ({report.detail})" if report.detail else ""
         raise SnapshotError(f"unifi console {report.outcome.value}{detail}")
-    return _wrap("unifi", unifi_report_to_dict(report))
+    data = unifi_report_to_dict(report)
+    if wifi is not None:
+        more = unifi_detail(
+            wifi,
+            audit=audit,
+            console=console,
+            name_filter=name_filter,
+            timeout=timeout,
+            reason=reason,
+        )
+        if more.outcome is SourceOutcome.REACHABLE and not more.detail:
+            data["wifi"] = more.to_dicts()
+    return _wrap("unifi", data)
 
 
 def build_ospf(
@@ -356,6 +373,7 @@ def run_all(
         return build_siklu(SikluDriver(config.siklu), config.siklu, audit=audit, reason=reason)
 
     def _unifi() -> dict[str, object]:
+        from obi.core.drivers.unifi_detail import UnifiDetailReader
         from obi.core.drivers.unifi_network import UnifiNetworkController
 
         assert config.unifi_network is not None  # gated by attempt()
@@ -366,6 +384,10 @@ def run_all(
             name_filter=config.unifi_network.name_filter,
             timeout=config.unifi_network.timeout,
             reason=reason,
+            # Where the wifi is another team's (questions = false), health is all obi collects.
+            wifi=UnifiDetailReader(config.unifi_network)
+            if config.unifi_network.questions
+            else None,
         )
 
     def _ospf() -> dict[str, object]:

@@ -26,7 +26,8 @@ DATA_ROUTES = (
     "/links.json", "/viewer.js", "/theme.css", "/voice.json", "/api/logs.json", "/api/watch.json",
     "/api/inventory.json", "/api/metrics.json", "/api/configs.json", "/api/router.json",
     "/api/phy.json", "/api/health.json", "/api/audit.json", "/api/radio.json",
-    "/api/radio-clip.wav", "/api/dash.json", "/not-a-route",
+    "/api/radio-clip.wav", "/api/dash.json", "/api/incidents.json", "/api/push.json",
+    "/sw.js", "/push.js", "/not-a-route",
 )  # fmt: skip
 
 
@@ -63,7 +64,7 @@ def test_nothing_but_login_and_liveness_without_sign_in(base: str) -> None:
         for path in DATA_ROUTES:
             assert client.get(path).status_code == 401, path
             assert client.head(path).status_code == 401, path
-        for path in ("/api/tool", "/api/turn"):
+        for path in ("/api/tool", "/api/turn", "/api/incidents-seen", "/api/push"):
             assert client.post(path, json={"tool": "routeros_ping"}).status_code == 401
         assert client.get("/healthz").text == "ok"
         assert "password" in client.get("/login").text
@@ -161,3 +162,26 @@ def test_password_is_a_known_secret_for_the_audit_trail(tmp_path: Path) -> None:
     config = watch_config(tmp_path)
     config.web.password = Secret(PASSWORD)
     assert PASSWORD in _all_known_secrets(config)
+
+
+def test_a_phone_can_put_obi_on_its_home_screen(base: str) -> None:
+    """166: fetched without the cookie; they hold a name, a colour and a picture."""
+
+    with _client(base) as client:
+        manifest = client.get("/manifest.webmanifest")
+        assert manifest.headers["content-type"] == "application/manifest+json"
+        for icon in manifest.json()["icons"]:
+            assert client.get("/" + icon["src"]).content.startswith(b"\x89PNG")
+
+
+@pytest.mark.parametrize(
+    ("asked", "kept"),
+    [("/?w=inc", "?w=inc"), ("/", ""), ("/?w=inc&x=1", ""), ("/?w=//evil", ""), ("/?next=/x", "")],
+)
+def test_sign_in_returns_to_the_page_asked_for(base: str, asked: str, kept: str) -> None:
+    with _client(base) as client:
+        login = client.get(asked).headers["location"]
+        assert login == f"/login{kept}"
+        assert f'action="{login}"' in client.get(login).text
+        answer = client.post(login, data={"password": PASSWORD})
+        assert answer.headers["location"] == f"/{kept}"

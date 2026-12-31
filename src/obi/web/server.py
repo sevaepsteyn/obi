@@ -24,6 +24,7 @@ import email
 import email.policy
 import json
 import logging
+import re
 import socket
 import ssl
 import subprocess
@@ -74,7 +75,14 @@ _CONTENT_TYPES = {
     ".css": "text/css; charset=utf-8",
     # 055: the terrain hillshade underlay raster, served beside terrain.json.
     ".png": "image/png",
+    ".webmanifest": "application/manifest+json",
 }
+
+
+#: Served without sign-in: a phone fetches these without the cookie, and they say only "obi".
+_HOME_SCREEN = ("/manifest.webmanifest", "/icon-192.png", "/icon-512.png")
+#: The page to return to after sign-in: ``/?w=inc`` and nothing freer than that.
+_PAGE = re.compile(r"w=[a-z]{1,12}")
 
 
 def _allowlist(
@@ -134,6 +142,13 @@ def _allowlist(
         "/widgets/sik.js": static_dir / "widgets" / "sik.js",
         "/widgets/unifi.js": static_dir / "widgets" / "unifi.js",
         "/widgets/nbx.js": static_dir / "widgets" / "nbx.js",
+        # 164: the incident inbox and its new-incident badge and alerts.
+        "/incidents.js": static_dir / "incidents.js",
+        # 166: push notifications, and what a phone needs to put obi on its home screen.
+        "/push.js": static_dir / "push.js",
+        "/sw.js": static_dir / "sw.js",
+        **{path: static_dir / path[1:] for path in _HOME_SCREEN},
+        "/widgets/inc.js": static_dir / "widgets" / "inc.js",
         "/widgets/watch.js": static_dir / "widgets" / "watch.js",
         # 041: the chart primitive + the two bespoke-UI widgets.
         "/chart.js": static_dir / "chart.js",
@@ -264,7 +279,7 @@ def handle_turn_request(handler: BaseHTTPRequestHandler, app: VoiceWebApp) -> No
     """
 
     # Deferred: the engine modules pull numpy/chat; a static-only server never loads them.
-    from obi.voice.web.turns import valid_conversation_id
+    from obi.voice.web.turns import VOICE_OFF_MESSAGE, valid_conversation_id
     from obi.voice.web.wav import WavError, WavTooLongError, decode
 
     try:
@@ -342,6 +357,9 @@ def handle_turn_request(handler: BaseHTTPRequestHandler, app: VoiceWebApp) -> No
             return
     else:
         assert audio is not None  # the exactly-one gate above guarantees
+        if app.transcriber is None:  # 161: before decode, which needs the voice extra's numpy
+            _send_json(handler, 503, {"error": VOICE_OFF_MESSAGE})
+            return
         try:
             capture = decode(audio, max_seconds=app.settings.web_max_seconds)
         except WavTooLongError as exc:
@@ -444,6 +462,9 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
     tool_recorder: AuditRecorder | None = None
     # 142: the sign-in gate; every route but /healthz and /login passes through it.
     auth: WebAuth
+    # 162: the bearer-token gate of /mcp. None ⇒ no token configured, so the route is a 404.
+    # Its own counter: a client with a stale token must not lock people out of /login.
+    mcp_auth: WebAuth | None = None
 
     # BaseHTTPRequestHandler writes access lines to stderr; route them to the obi logger.
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - stdlib signature
@@ -467,7 +488,9 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         if path == "/login":
             self._login_page(head_only=head_only)
             return
-        if not self._signed_in(path, head_only=head_only):
+        if path == "/mcp" and self._mcp(head_only=head_only):
+            return
+        if path not in _HOME_SCREEN and not self._signed_in(path, head_only=head_only):
             return
         if path == "/voice.json":
             self._voice_json(head_only=head_only)
@@ -482,6 +505,17 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             from obi.web.data_api import handle_watch_request
 
             handle_watch_request(self, self.watch_dir, self.logs_settings, head_only=head_only)
+            return
+        if path == "/api/incidents.json":
+            # 164: the incident inbox — the incident service's store, never a device.
+            from obi.web.data_api import handle_incidents_request
+
+            handle_incidents_request(self, self.configs_app_config, head_only=head_only)
+            return
+        if path == "/api/push.json":
+            from obi.web.data_api import handle_push_request
+
+            handle_push_request(self, self.configs_app_config, head_only=head_only)
             return
         if path == "/api/inventory.json":
             from obi.web.data_api import handle_inventory_request
@@ -576,10 +610,19 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _voice_json(self, *, head_only: bool) -> None:
-        """The voice capability probe (032, contracts/ar-voice-api.md): always answerable."""
+        """The capability probe (032, contracts/ar-voice-api.md): always answerable.
 
+        ``enabled`` is speech; ``chat`` (161) is the turn engine itself, which also runs without
+        speech and then takes typed questions only.
+        """
+
+        app = self.voice_app
         body = json.dumps(
-            {"enabled": self.voice_app is not None, "max_seconds": self.voice_max_seconds}
+            {
+                "enabled": app is not None and app.transcriber is not None,
+                "chat": app is not None,
+                "max_seconds": self.voice_max_seconds,
+            }
         ).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -598,7 +641,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             return True
         if path in ("/", "/index.html"):
             self.send_response(303)
-            self.send_header("Location", "/login")
+            self.send_header("Location", f"/login{self._page()}")
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -615,8 +658,26 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         return False
 
+    def _page(self) -> str:
+        """The page asked for, as a query: sign-in returns to it."""
+
+        query = self.path.partition("?")[2]
+        return f"?{query}" if _PAGE.fullmatch(query) else ""
+
+    def _mcp(self, *, head_only: bool = False) -> bool:
+        """162: MCP over HTTP, behind its own token. False when the route is not configured."""
+
+        if self.mcp_auth is None or self.configs_app_config is None:
+            return False
+        from obi.web.mcp_api import handle_mcp_request
+
+        handle_mcp_request(
+            self, self.mcp_auth, self.configs_app_config, self.tool_recorder, head_only=head_only
+        )
+        return True
+
     def _login_page(self, message: str = "", *, status: int = 200, head_only: bool = False) -> None:
-        body = login_page(message)
+        body = login_page(message, self._page())
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -651,7 +712,7 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
             return
         self._audit_login("ok")
         self.send_response(303)
-        self.send_header("Location", "/")
+        self.send_header("Location", f"/{self._page()}")
         self.send_header("Set-Cookie", self.auth.issue_cookie())
         self.send_header("Content-Length", "0")
         self.send_header("Cache-Control", "no-store")
@@ -687,6 +748,8 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
         if path == "/login":
             self._login()
             return
+        if path == "/mcp" and self._mcp():
+            return
         if not self._signed_in(path):
             return
         if path == "/api/turn" and self.voice_app is not None:
@@ -700,11 +763,22 @@ class _WebRequestHandler(BaseHTTPRequestHandler):
 
             handle_tool_request(self, self.configs_app_config, self.tool_recorder)
             return
+        if path == "/api/incidents-seen":
+            from obi.web.data_api import handle_incidents_seen_request
+
+            handle_incidents_seen_request(self, self.configs_app_config)
+            return
+        if path == "/api/push":
+            from obi.web.data_api import handle_push_device_request
+
+            handle_push_device_request(self, self.configs_app_config)
+            return
         if path in self.routes or path in (
             "/healthz", "/voice.json", "/api/logs.json", "/api/watch.json", "/api/inventory.json",
             "/api/metrics.json", "/api/configs.json", "/api/audit.json", "/api/router.json",
             "/api/phy.json", "/api/radio.json", "/api/radio-clip.wav", "/api/dash.json",
             "/api/health.json",
+            "/api/incidents.json", "/api/push.json",
         ):
             self.send_error(405, "GET/HEAD only")
             return
@@ -729,6 +803,7 @@ def create_server(
     radio_settings: RadioSettings | None = None,
     dash_settings: DashSettings | None = None,
     password: Secret | None = None,
+    mcp_token: Secret | None = None,
 ) -> ThreadingHTTPServer:
     """Build the TLS-wrapped, allowlisted server (not yet serving — caller runs it).
 
@@ -763,6 +838,7 @@ def create_server(
             "dash_settings": dash_settings,
             "tool_recorder": tool_recorder,
             "auth": WebAuth(password.reveal() if password is not None else None, state_dir),
+            "mcp_auth": WebAuth(mcp_token.reveal(), state_dir) if mcp_token is not None else None,
         },
     )
     server = _QuietTLSServer((bind, port), handler)

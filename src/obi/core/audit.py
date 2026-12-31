@@ -425,8 +425,10 @@ def _all_known_secrets(config: Config) -> tuple[str, ...]:
     secrets: list[str] = []
     if config.web.password is not None:
         secrets.append(config.web.password.reveal())
+    if config.web.mcp_token is not None:
+        secrets.append(config.web.mcp_token.reveal())
     if config.routeros is not None:
-        secrets.append(config.routeros.password.reveal())
+        secrets.extend(secret.reveal() for secret in config.routeros.passwords)
     if config.uisp is not None:
         secrets.append(config.uisp.token.reveal())
     if config.netbox is not None:
@@ -438,8 +440,8 @@ def _all_known_secrets(config: Config) -> tuple[str, ...]:
     if config.unifi_sm is not None:
         secrets.append(config.unifi_sm.api_key.reveal())
     if config.unifi_internal is not None:
-        secrets.append(config.unifi_internal.username.reveal())
-        secrets.append(config.unifi_internal.password.reveal())
+        internal = config.unifi_internal
+        secrets += [s.reveal() for s in (internal.username, internal.password) if s is not None]
     if config.siklu is not None:
         secrets.append(config.siklu.password.reveal())
     if config.snmp is not None:
