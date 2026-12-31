@@ -45,7 +45,7 @@ const mount = module.mount ?? module.default?.mount ?? module.default;
 await mount(host, { params: {}, setName() {}, autofocus: false });
 
 const ask = host.querySelector('.talk-ask');
-ask.value = 'is mars up?';
+ask.value = 'is north-gw up?';
 ask.listeners.keydown?.({ key: 'Enter' });
 await new Promise((resolve) => setTimeout(resolve, 20));
 

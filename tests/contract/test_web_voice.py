@@ -664,7 +664,7 @@ def test_talk_widget_gates_typing_on_chat_and_the_mic_on_voice(
     out = _mount_talk(voice_json)
     assert out["typing"] is typing
     assert out["mic"] is mic
-    assert out["posted"] == (["is mars up?"] if typing else [])
+    assert out["posted"] == (["is north-gw up?"] if typing else [])
     assert bool(out["unavailable"]) is not typing
 
 
